@@ -1,145 +1,186 @@
-use crate::{
-    crypto::{aes_gcm::AesGcmCipher, chacha::ChaChaCipher, derive_key, Cipher},
-    formats::{image as img, wav, CarrierFormat},
-    header::{AlgoId, CryptoId, PayloadHeader, HEADER_SIZE},
-    stego::{lsb::LsbEngine, StegoEngine},
-    state::AppState,
-};
-use anyhow::Result;
-use rand::RngCore;
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use std::path::Path;
+use tauri::ipc::Channel;
+use zeroize::Zeroizing;
 
-#[tauri::command]
-pub fn write_temp_text(content: String) -> Result<String, String> {
-    let mut id_bytes = [0u8; 4];
-    rand::thread_rng().fill_bytes(&mut id_bytes);
-    let id = u32::from_le_bytes(id_bytes);
-    let path = std::env::temp_dir().join(format!("zstego_{:08x}.txt", id));
-    std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
-}
+use crate::crypto::CipherId;
+use crate::formats::{extension, Carrier, CarrierFormat};
+use crate::stego::payload::{self, Kind, MAX_PAYLOAD};
+use crate::stego::{container, Stage};
+
+pub const MIN_PASSWORD: usize = 8;
 
 #[derive(Debug, Deserialize)]
-pub struct EncodeOptions {
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PayloadSource {
+    File { path: String },
+    Text { text: String },
+}
+
+#[derive(Deserialize)]
+pub struct EncodeRequest {
     pub carrier_path: String,
-    pub payload_path: String,
     pub output_path: String,
-    pub algorithm: String,
-    pub encryption: String,
+    pub payload: PayloadSource,
+    pub cipher: String,
     pub password: String,
-    pub lsb_bits: u8,
-    pub shuffle_seed: Option<u64>,
-    pub strip_exif: bool,
+    pub bits: u8,
+    #[serde(default)]
+    pub seed: Option<String>,
+    #[serde(default)]
+    pub algorithm: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct EncodeResult {
     pub output_path: String,
     pub payload_bytes: u64,
+    pub stored_bytes: u64,
     pub capacity_bytes: u64,
-    pub capacity_used_pct: f32,
+    pub used_pct: f64,
+    pub output_bytes: u64,
+    pub changed_slots: u64,
+    pub total_slots: u64,
+    pub cipher: String,
+    pub bits: u8,
 }
 
 #[tauri::command]
-pub async fn encode_file(
-    opts: EncodeOptions,
-    _state: State<'_, AppState>,
-) -> Result<EncodeResult, String> {
-    encode_inner(opts).await.map_err(|e| e.to_string())
+pub async fn encode_file(request: EncodeRequest, on_progress: Channel<Stage>) -> Result<EncodeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = |stage: Stage| {
+            let _ = on_progress.send(stage);
+        };
+        encode(request, &report).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-async fn encode_inner(opts: EncodeOptions) -> Result<EncodeResult> {
+pub fn normalize_seed(seed: Option<String>) -> Result<Zeroizing<String>> {
+    let seed = Zeroizing::new(seed.unwrap_or_default());
+    if seed.chars().count() > 128 {
+        bail!("The shuffle seed is longer than 128 characters.");
+    }
+    if seed.chars().any(char::is_control) {
+        bail!("The shuffle seed contains a control character.");
+    }
+    Ok(Zeroizing::new(seed.trim().to_string()))
+}
 
-    let payload_raw = std::fs::read(&opts.payload_path)?;
-
-
-    let payload_compressed = zstd::encode_all(payload_raw.as_slice(), 3)?;
-
-
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut salt);
-    rand::thread_rng().fill_bytes(&mut nonce);
-
-
-    let key = derive_key(&opts.password, &salt)?;
-    let crypto_id = match opts.encryption.as_str() {
-        "chacha20" => CryptoId::ChaCha,
-        _ => CryptoId::AesGcm,
-    };
-    let cipher: Box<dyn Cipher> = match crypto_id {
-        CryptoId::AesGcm => Box::new(AesGcmCipher::new(&key)),
-        CryptoId::ChaCha => Box::new(ChaChaCipher::new(&key)),
-    };
-    let ciphertext = cipher.encrypt(&nonce, &payload_compressed)?;
-
-
-    let algo_id = match opts.algorithm.as_str() {
-        "dct"    => AlgoId::Dct,
-        "phase"  => AlgoId::Phase,
-        "echo"   => AlgoId::Echo,
-        "spread" => AlgoId::Spread,
-        _        => AlgoId::Lsb,
-    };
-    let header = PayloadHeader::new(algo_id, crypto_id, opts.lsb_bits, salt, nonce, payload_compressed.len() as u64);
-    let header_bytes = header.to_bytes();
-
-
-    let header_channel_count = HEADER_SIZE * 8;
-
-
-    let carrier_path = std::path::Path::new(&opts.carrier_path);
-    let output_path  = std::path::Path::new(&opts.output_path);
-    let format = CarrierFormat::detect(carrier_path)?;
-
-    let (capacity_bytes, output_path_str) = if format.is_image() {
-        if opts.strip_exif {
-            img::strip_metadata(carrier_path, output_path)?;
+pub fn check_output(format: CarrierFormat, carrier: &Path, output: &Path) -> Result<()> {
+    let ext = extension(output);
+    let ok = if format.is_image() { matches!(ext.as_str(), "png" | "bmp") } else { ext == "wav" };
+    if !ok {
+        if format.is_image() {
+            bail!("Save an image carrier as .png or .bmp. Other formats would lose the hidden bits.");
         }
-        let img = img::load_rgba(carrier_path)?;
-        let raw = img::to_raw_rgba(&img);
+        bail!("Save an audio carrier as .wav. Other formats would lose the hidden bits.");
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(carrier), std::fs::canonicalize(output)) {
+        if a == b {
+            bail!("Pick a different name. Saving over the carrier would replace your original.");
+        }
+    }
+    Ok(())
+}
 
+pub fn encode(mut request: EncodeRequest, progress: &dyn Fn(Stage)) -> Result<EncodeResult> {
+    let password = Zeroizing::new(std::mem::take(&mut request.password));
+    if let Some(algo) = request.algorithm.as_deref() {
+        if algo != "lsb" {
+            bail!("Only LSB embedding is available. \"{algo}\" is not supported.");
+        }
+    }
+    if password.chars().count() < MIN_PASSWORD {
+        bail!("Use a password of at least {MIN_PASSWORD} characters.");
+    }
+    if !(1..=4).contains(&request.bits) {
+        bail!("Depth must be 1 to 4 bits.");
+    }
+    let cipher = CipherId::parse(&request.cipher)?;
+    let seed = normalize_seed(request.seed.take())?;
+    let carrier_path = Path::new(&request.carrier_path);
+    let output_path = Path::new(&request.output_path);
+    let format = CarrierFormat::detect(carrier_path)?;
+    check_output(format, carrier_path, output_path)?;
 
-        let header_engine = LsbEngine::new(1, opts.shuffle_seed);
-        let stego_raw = header_engine.embed(&raw, &header_bytes)?;
-
-
-        let payload_engine = LsbEngine::new(opts.lsb_bits, opts.shuffle_seed);
-        let stego_raw = payload_engine.embed_at_offset(&stego_raw, &ciphertext, header_channel_count)?;
-
-        let payload_channels = raw.len().saturating_sub(header_channel_count);
-        let cap = (payload_channels * opts.lsb_bits as usize) / 8;
-
-        let stego_img = img::from_raw_rgba(stego_raw, img.width(), img.height())?;
-        img::save_png(&stego_img, output_path)?;
-        (cap as u64, opts.output_path.clone())
-    } else {
-        let wav_data = wav::load_wav(carrier_path)?;
-        let raw: Vec<u8> = wav_data.samples.iter().flat_map(|&s| (s as i16).to_le_bytes()).collect();
-
-        let header_engine = LsbEngine::new(1, opts.shuffle_seed);
-        let stego_raw = header_engine.embed(&raw, &header_bytes)?;
-
-        let payload_engine = LsbEngine::new(opts.lsb_bits, opts.shuffle_seed);
-        let stego_raw = payload_engine.embed_at_offset(&stego_raw, &ciphertext, header_channel_count)?;
-
-        let payload_channels = raw.len().saturating_sub(header_channel_count);
-        let cap = (payload_channels * opts.lsb_bits as usize) / 8;
-
-        let stego_samples: Vec<i32> = stego_raw.chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]) as i32)
-            .collect();
-        let stego_wav = wav::WavData { spec: wav_data.spec, samples: stego_samples };
-        wav::save_wav(&stego_wav, output_path)?;
-        (cap as u64, opts.output_path.clone())
+    progress(Stage::Read);
+    let (_, mut carrier) = Carrier::load(carrier_path)?;
+    let (packed, payload_bytes) = match &request.payload {
+        PayloadSource::File { path } => {
+            let p = Path::new(path);
+            let size = std::fs::metadata(p).with_context(|| format!("Could not read the payload {path}"))?.len();
+            if size as usize > MAX_PAYLOAD {
+                bail!("The payload is larger than 1 GiB, which no carrier can hold.");
+            }
+            let data = Zeroizing::new(std::fs::read(p).with_context(|| format!("Could not read the payload {path}"))?);
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            (payload::pack(Kind::File, &name, &data)?, size)
+        }
+        PayloadSource::Text { text } => {
+            if text.is_empty() {
+                bail!("The message is empty.");
+            }
+            (payload::pack(Kind::Text, "", text.as_bytes())?, text.len() as u64)
+        }
     };
+    if let PayloadSource::Text { text } = &mut request.payload {
+        zeroize::Zeroize::zeroize(text);
+    }
+    let compressed = payload::compress(&packed)?;
+    drop(packed);
+    let slots = carrier.slot_count();
+    let room = container::capacity(slots, request.bits);
+    if compressed.len() > room {
+        bail!(
+            "This needs {} after compression, but the carrier holds {} at {} bit{}. Raise the depth or pick a larger carrier.",
+            human(compressed.len() as u64),
+            human(room as u64),
+            request.bits,
+            if request.bits == 1 { "" } else { "s" }
+        );
+    }
 
-    let used_pct = ciphertext.len() as f32 / capacity_bytes as f32 * 100.0;
+    let embedded = container::embed(&mut carrier, password.as_bytes(), seed.as_bytes(), cipher, request.bits, &compressed, progress)?;
+
+    progress(Stage::Write);
+    carrier.save(output_path)?;
+    drop(carrier);
+
+    progress(Stage::Verify);
+    let readback = Carrier::load(output_path).map(|(_, c)| embedded.reads_back_from(&c)).unwrap_or(false);
+    if !readback {
+        let _ = std::fs::remove_file(output_path);
+        bail!("The saved file did not read back the same, so it was removed. Try saving as PNG or WAV.");
+    }
+    let output_bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     Ok(EncodeResult {
-        output_path: output_path_str,
-        payload_bytes: ciphertext.len() as u64,
-        capacity_bytes,
-        capacity_used_pct: used_pct,
+        output_path: request.output_path.clone(),
+        payload_bytes,
+        stored_bytes: embedded.stored_bytes() as u64,
+        capacity_bytes: room as u64,
+        used_pct: compressed.len() as f64 / room.max(1) as f64 * 100.0,
+        output_bytes,
+        changed_slots: embedded.changed_slots() as u64,
+        total_slots: slots as u64,
+        cipher: cipher.id().into(),
+        bits: request.bits,
     })
+}
+
+pub fn human(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
 }

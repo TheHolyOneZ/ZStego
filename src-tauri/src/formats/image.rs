@@ -1,69 +1,132 @@
-use anyhow::Result;
-use image::{ImageBuffer, Rgba, RgbaImage};
+use anyhow::{Context, Result};
+use image::{ColorType, DynamicImage, ExtendedColorType, ImageFormat};
 use std::path::Path;
 
-pub fn load_rgba(path: &Path) -> Result<RgbaImage> {
-    let img = image::open(path)?;
-    Ok(img.to_rgba8())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Gray,
+    GrayAlpha,
+    Rgb,
+    Rgba,
 }
 
-pub fn save_png(img: &RgbaImage, path: &Path) -> Result<()> {
-    img.save(path)?;
-    Ok(())
-}
-
-
-pub fn to_raw_rgba(img: &RgbaImage) -> Vec<u8> {
-    img.as_raw().clone()
-}
-
-
-pub fn from_raw_rgba(bytes: Vec<u8>, width: u32, height: u32) -> Result<RgbaImage> {
-    ImageBuffer::from_raw(width, height, bytes)
-        .ok_or_else(|| anyhow::anyhow!("failed to create image from raw bytes"))
-}
-
-
-pub fn strip_metadata(path: &Path, out_path: &Path) -> Result<()> {
-    let img = image::open(path)?;
-    img.save(out_path)?;
-    Ok(())
-}
-
-
-pub fn thumbnail_base64(path: &Path) -> Result<String> {
-    let img = image::open(path)?;
-    let thumb = img.thumbnail(200, 200);
-    let mut buf = Vec::new();
-    thumb.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)?;
-    Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &buf))
-}
-
-
-pub fn channel_histograms(img: &RgbaImage) -> [[u64; 256]; 4] {
-    let mut hists = [[0u64; 256]; 4];
-    for px in img.pixels() {
-        for (c, &v) in px.0.iter().enumerate() {
-            hists[c][v as usize] += 1;
+impl Layout {
+    pub fn channels(self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::GrayAlpha => 2,
+            Self::Rgb => 3,
+            Self::Rgba => 4,
         }
     }
-    hists
+
+    pub fn color_channels(self) -> usize {
+        match self {
+            Self::Gray | Self::GrayAlpha => 1,
+            Self::Rgb | Self::Rgba => 3,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gray => "gray",
+            Self::GrayAlpha => "gray-alpha",
+            Self::Rgb => "rgb",
+            Self::Rgba => "rgba",
+        }
+    }
+
+    fn extended(self) -> ExtendedColorType {
+        match self {
+            Self::Gray => ExtendedColorType::L8,
+            Self::GrayAlpha => ExtendedColorType::La8,
+            Self::Rgb => ExtendedColorType::Rgb8,
+            Self::Rgba => ExtendedColorType::Rgba8,
+        }
+    }
 }
 
+#[derive(Debug, Clone)]
+pub struct ImageCarrier {
+    pub width: u32,
+    pub height: u32,
+    pub layout: Layout,
+    pub data: Vec<u8>,
+}
 
-pub fn pixel_diff(a: &RgbaImage, b: &RgbaImage, amplify: u8) -> Result<RgbaImage> {
-    anyhow::ensure!(
-        a.dimensions() == b.dimensions(),
-        "images must have the same dimensions for diff"
-    );
-    let (w, h) = a.dimensions();
-    let mut out: RgbaImage = ImageBuffer::new(w, h);
-    for (x, y, px_a) in a.enumerate_pixels() {
-        let px_b = b.get_pixel(x, y);
-        let r = ((px_a[0] as i16 - px_b[0] as i16).unsigned_abs() as u32 * amplify as u32).min(255) as u8;
-        let g = ((px_a[1] as i16 - px_b[1] as i16).unsigned_abs() as u32 * amplify as u32).min(255) as u8;
-        let b_ch = ((px_a[2] as i16 - px_b[2] as i16).unsigned_abs() as u32 * amplify as u32).min(255) as u8;
-        out.put_pixel(x, y, Rgba([r, g, b_ch, 255]));
+impl ImageCarrier {
+    pub fn load(path: &Path) -> Result<Self> {
+        let img = image::open(path).with_context(|| format!("Could not read the image {}", display_name(path)))?;
+        Ok(Self::from_dynamic(img))
     }
-    Ok(out)
+
+    pub fn from_dynamic(img: DynamicImage) -> Self {
+        let (width, height) = (img.width(), img.height());
+        let (layout, data) = match img.color() {
+            ColorType::L8 | ColorType::L16 => (Layout::Gray, img.into_luma8().into_raw()),
+            ColorType::La8 | ColorType::La16 => (Layout::GrayAlpha, img.into_luma_alpha8().into_raw()),
+            c if c.has_alpha() => (Layout::Rgba, img.into_rgba8().into_raw()),
+            _ => (Layout::Rgb, img.into_rgb8().into_raw()),
+        };
+        Self { width, height, layout, data }
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.width as usize * self.height as usize * self.layout.color_channels()
+    }
+
+    #[inline]
+    pub fn byte_index(&self, slot: usize) -> usize {
+        let color = self.layout.color_channels();
+        (slot / color) * self.layout.channels() + slot % color
+    }
+
+    pub fn save(&self, path: &Path, format: ImageFormat) -> Result<()> {
+        image::save_buffer_with_format(path, &self.data, self.width, self.height, self.layout.extended(), format)
+            .with_context(|| format!("Could not write {}", display_name(path)))
+    }
+
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let pixels = self.width as usize * self.height as usize;
+        let mut out = Vec::with_capacity(pixels * 4);
+        for px in self.data.chunks_exact(self.layout.channels()) {
+            match self.layout {
+                Layout::Gray => out.extend_from_slice(&[px[0], px[0], px[0], 255]),
+                Layout::GrayAlpha => out.extend_from_slice(&[px[0], px[0], px[0], px[1]]),
+                Layout::Rgb => out.extend_from_slice(&[px[0], px[1], px[2], 255]),
+                Layout::Rgba => out.extend_from_slice(px),
+            }
+        }
+        out
+    }
+}
+
+pub fn display_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{GrayImage, RgbImage, RgbaImage};
+
+    #[test]
+    fn slots_skip_alpha() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_fn(3, 2, |x, y| image::Rgba([x as u8, y as u8, 9, 200])));
+        let c = ImageCarrier::from_dynamic(img);
+        assert_eq!(c.layout, Layout::Rgba);
+        assert_eq!(c.slot_count(), 3 * 2 * 3);
+        let touched: Vec<usize> = (0..c.slot_count()).map(|s| c.byte_index(s)).collect();
+        assert!(touched.iter().all(|i| i % 4 != 3));
+        assert_eq!(touched[..4], [0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn rgb_and_gray_keep_their_layout() {
+        let rgb = ImageCarrier::from_dynamic(DynamicImage::ImageRgb8(RgbImage::new(4, 4)));
+        assert_eq!((rgb.layout, rgb.slot_count()), (Layout::Rgb, 48));
+        let gray = ImageCarrier::from_dynamic(DynamicImage::ImageLuma8(GrayImage::new(4, 4)));
+        assert_eq!((gray.layout, gray.slot_count()), (Layout::Gray, 16));
+        assert_eq!(gray.to_rgba().len(), 64);
+    }
 }

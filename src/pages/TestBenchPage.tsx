@@ -1,504 +1,313 @@
-import { useState, useRef, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { motion, AnimatePresence } from 'framer-motion';
-import { tauriApi } from '../lib/tauri';
-import { useTauriDrop, pickCarrier } from '../lib/fileDrop';
-import { basename } from '../lib/utils';
+import { useRef } from 'react';
+import { create } from 'zustand';
+import { pickCarrier, useDropTarget } from '../lib/files';
+import { basename, errorText, formatBytes } from '../lib/format';
+import { useKeys } from '../lib/keys';
+import { api, cipherLabel, type CarrierInfo, type CipherId, type Depth } from '../lib/tauri';
+import { Button } from '../ui/Button';
+import { Empty } from '../ui/Empty';
+import { Icon } from '../ui/Icon';
+import { toast } from '../ui/Toast';
 
+const PAYLOAD = 'Z-Stego round trip, 0123456789, ünïcödé, a line\nand a tab\tat the end.';
 
-const TEST_PAYLOAD = 'ZStego Roundtrip OK — 0123456789 — \u2713';
-
-
-interface TestCase {
+interface Check {
   id: string;
-  label: string;
   group: string;
-  algorithm: string;
-  encryption: string;
-  lsb_bits: number;
-  shuffle_seed: number | null;
-  strip_exif: boolean;
+  label: string;
+  cipher: CipherId;
+  bits: Depth;
+  seed: string | null;
+  expect: 'roundtrip' | 'wrong-password' | 'missing-seed';
 }
 
-const TEST_CASES: TestCase[] = [
-
-  { id: 'lsb-1-aes',         label: 'LSB 1-bit · AES-GCM',                   group: 'LSB / AES-GCM',    algorithm: 'lsb',    encryption: 'aes-gcm',  lsb_bits: 1, shuffle_seed: null,   strip_exif: false },
-  { id: 'lsb-2-aes',         label: 'LSB 2-bit · AES-GCM',                   group: 'LSB / AES-GCM',    algorithm: 'lsb',    encryption: 'aes-gcm',  lsb_bits: 2, shuffle_seed: null,   strip_exif: false },
-  { id: 'lsb-4-aes',         label: 'LSB 4-bit · AES-GCM',                   group: 'LSB / AES-GCM',    algorithm: 'lsb',    encryption: 'aes-gcm',  lsb_bits: 4, shuffle_seed: null,   strip_exif: false },
-
-  { id: 'lsb-1-cha',         label: 'LSB 1-bit · ChaCha20',                  group: 'LSB / ChaCha20',   algorithm: 'lsb',    encryption: 'chacha20', lsb_bits: 1, shuffle_seed: null,   strip_exif: false },
-  { id: 'lsb-2-cha',         label: 'LSB 2-bit · ChaCha20',                  group: 'LSB / ChaCha20',   algorithm: 'lsb',    encryption: 'chacha20', lsb_bits: 2, shuffle_seed: null,   strip_exif: false },
-  { id: 'lsb-4-cha',         label: 'LSB 4-bit · ChaCha20',                  group: 'LSB / ChaCha20',   algorithm: 'lsb',    encryption: 'chacha20', lsb_bits: 4, shuffle_seed: null,   strip_exif: false },
-
-  { id: 'lsb-1-aes-seed',    label: 'LSB 1-bit · AES-GCM · seed=42',        group: 'LSB + Seed',       algorithm: 'lsb',    encryption: 'aes-gcm',  lsb_bits: 1, shuffle_seed: 42,     strip_exif: false },
-  { id: 'lsb-2-aes-seed',    label: 'LSB 2-bit · AES-GCM · seed=42',        group: 'LSB + Seed',       algorithm: 'lsb',    encryption: 'aes-gcm',  lsb_bits: 2, shuffle_seed: 42,     strip_exif: false },
-  { id: 'lsb-4-aes-seed',    label: 'LSB 4-bit · AES-GCM · seed=42',        group: 'LSB + Seed',       algorithm: 'lsb',    encryption: 'aes-gcm',  lsb_bits: 4, shuffle_seed: 42,     strip_exif: false },
-  { id: 'lsb-1-cha-seed',    label: 'LSB 1-bit · ChaCha20 · seed=42',       group: 'LSB + Seed',       algorithm: 'lsb',    encryption: 'chacha20', lsb_bits: 1, shuffle_seed: 42,     strip_exif: false },
-  { id: 'lsb-4-cha-seed',    label: 'LSB 4-bit · ChaCha20 · seed=42',       group: 'LSB + Seed',       algorithm: 'lsb',    encryption: 'chacha20', lsb_bits: 4, shuffle_seed: 42,     strip_exif: false },
-
-  { id: 'lsb-1-aes-exif',    label: 'LSB 1-bit · AES-GCM · strip EXIF',     group: 'Strip EXIF',       algorithm: 'lsb',    encryption: 'aes-gcm',  lsb_bits: 1, shuffle_seed: null,   strip_exif: true  },
-  { id: 'lsb-1-cha-exif',    label: 'LSB 1-bit · ChaCha20 · strip EXIF',    group: 'Strip EXIF',       algorithm: 'lsb',    encryption: 'chacha20', lsb_bits: 1, shuffle_seed: null,   strip_exif: true  },
-
-  { id: 'lsb-4-cha-all',     label: 'LSB 4-bit · ChaCha20 · seed + EXIF',   group: 'Combined',         algorithm: 'lsb',    encryption: 'chacha20', lsb_bits: 4, shuffle_seed: 999999, strip_exif: true  },
-  { id: 'lsb-4-aes-all',     label: 'LSB 4-bit · AES-GCM · seed + EXIF',    group: 'Combined',         algorithm: 'lsb',    encryption: 'aes-gcm',  lsb_bits: 4, shuffle_seed: 999999, strip_exif: true  },
-
-  { id: 'dct-1-aes',         label: 'DCT · AES-GCM',                         group: 'Other Algos',      algorithm: 'dct',    encryption: 'aes-gcm',  lsb_bits: 1, shuffle_seed: null,   strip_exif: false },
-  { id: 'dct-1-cha',         label: 'DCT · ChaCha20',                        group: 'Other Algos',      algorithm: 'dct',    encryption: 'chacha20', lsb_bits: 1, shuffle_seed: null,   strip_exif: false },
-  { id: 'phase-1-aes',       label: 'Phase · AES-GCM',                       group: 'Other Algos',      algorithm: 'phase',  encryption: 'aes-gcm',  lsb_bits: 1, shuffle_seed: null,   strip_exif: false },
-  { id: 'echo-1-aes',        label: 'Echo · AES-GCM',                        group: 'Other Algos',      algorithm: 'echo',   encryption: 'aes-gcm',  lsb_bits: 1, shuffle_seed: null,   strip_exif: false },
-  { id: 'spread-1-aes',      label: 'Spread · AES-GCM',                      group: 'Other Algos',      algorithm: 'spread', encryption: 'aes-gcm',  lsb_bits: 1, shuffle_seed: null,   strip_exif: false },
+const CHECKS: Check[] = [
+  ...([1, 2, 3, 4] as Depth[]).map((bits) => ({
+    id: `aes-${bits}`,
+    group: 'AES-256-GCM',
+    label: `${bits} bit${bits === 1 ? '' : 's'} per value`,
+    cipher: 'aes-gcm' as CipherId,
+    bits,
+    seed: null,
+    expect: 'roundtrip' as const,
+  })),
+  ...([1, 2, 3, 4] as Depth[]).map((bits) => ({
+    id: `chacha-${bits}`,
+    group: 'ChaCha20-Poly1305',
+    label: `${bits} bit${bits === 1 ? '' : 's'} per value`,
+    cipher: 'chacha20' as CipherId,
+    bits,
+    seed: null,
+    expect: 'roundtrip' as const,
+  })),
+  { id: 'seed-word', group: 'With a shuffle seed', label: 'Seed "harbour-42", AES, 1 bit', cipher: 'aes-gcm', bits: 1, seed: 'harbour-42', expect: 'roundtrip' },
+  { id: 'seed-number', group: 'With a shuffle seed', label: 'Seed "7", ChaCha20, 2 bits', cipher: 'chacha20', bits: 2, seed: '7', expect: 'roundtrip' },
+  { id: 'seed-unicode', group: 'With a shuffle seed', label: 'Seed with accents, AES, 4 bits', cipher: 'aes-gcm', bits: 4, seed: 'süßes geheimnis', expect: 'roundtrip' },
+  {
+    id: 'seed-long',
+    group: 'With a shuffle seed',
+    label: 'Seed of 22 digits, ChaCha20, 3 bits',
+    cipher: 'chacha20',
+    bits: 3,
+    seed: '1234567890123456789012',
+    expect: 'roundtrip',
+  },
+  { id: 'wrong-password', group: 'Refusals', label: 'A wrong password opens nothing', cipher: 'aes-gcm', bits: 1, seed: null, expect: 'wrong-password' },
+  { id: 'missing-seed', group: 'Refusals', label: 'A missing seed opens nothing', cipher: 'chacha20', bits: 1, seed: 'harbour-42', expect: 'missing-seed' },
 ];
 
+const GROUPS = [...new Set(CHECKS.map((c) => c.group))];
 
-type TestStatus = 'idle' | 'running' | 'pass' | 'fail' | 'error';
+type Status = 'waiting' | 'running' | 'pass' | 'fail';
 
-interface TestResult {
-  status: TestStatus;
+interface Outcome {
+  status: Status;
   encodeMs?: number;
   decodeMs?: number;
-  totalMs?: number;
-  password?: string;
-  error?: string;
+  note?: string;
 }
 
-type Results = Record<string, TestResult>;
-
-
-function randomPassword(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%^&*';
-  let pw = '';
-  for (let i = 0; i < 18; i++) pw += chars[Math.floor(Math.random() * chars.length)];
-  return pw;
+interface BenchState {
+  path: string | null;
+  info: CarrierInfo | null;
+  error: string | null;
+  running: boolean;
+  stop: boolean;
+  results: Record<string, Outcome>;
+  patch: (p: Partial<BenchState>) => void;
+  choose: (path: string) => Promise<void>;
+  run: () => Promise<void>;
 }
 
-function fmt(ms: number | undefined): string {
-  if (ms === undefined) return '—';
-  return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`;
+function password(): string {
+  const a = new Uint8Array(12);
+  crypto.getRandomValues(a);
+  return Array.from(a, (b) => b.toString(36).padStart(2, '0')).join('');
 }
 
-const GROUPS = [...new Set(TEST_CASES.map((tc) => tc.group))];
-
-
-function StatusBadge({ status }: { status: TestStatus }) {
-  const map: Record<TestStatus, { label: string; color: string; bg: string }> = {
-    idle:    { label: 'PENDING', color: 'var(--text-muted)',     bg: 'var(--bg-input)' },
-    running: { label: 'RUNNING', color: 'var(--accent-primary)', bg: 'color-mix(in srgb, var(--accent-primary) 12%, transparent)' },
-    pass:    { label: 'PASS',    color: 'var(--accent-success)', bg: 'color-mix(in srgb, var(--accent-success) 12%, transparent)' },
-    fail:    { label: 'FAIL',    color: 'var(--accent-warning)', bg: 'color-mix(in srgb, var(--accent-warning) 12%, transparent)' },
-    error:   { label: 'ERROR',   color: 'var(--accent-danger)',  bg: 'color-mix(in srgb, var(--accent-danger)  12%, transparent)' },
-  };
-  const { label, color, bg } = map[status];
-  return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '2px 8px', borderRadius: 'var(--radius-full)', background: bg, color, fontSize: 10, fontWeight: 700, letterSpacing: '0.06em', fontFamily: 'var(--font-mono)', flexShrink: 0 }}>
-      {status === 'running' && <SpinnerIcon />}
-      {status === 'pass'    && '✓ '}
-      {status === 'error' || status === 'fail' ? '✕ ' : ''}
-      {label}
-    </span>
-  );
-}
-
-
-export function TestBenchPage() {
-  const [carrierPath, setCarrierPath] = useState<string | null>(null);
-  const [results, setResults] = useState<Results>({});
-  const [isRunning, setIsRunning] = useState(false);
-  const [currentId, setCurrentId] = useState<string | null>(null);
-  const abortRef = useRef(false);
-  const dropRef = useRef<HTMLDivElement>(null);
-
-  const handlePaths = useCallback((paths: string[]) => {
-    const p = paths[0];
-    if (p) { setCarrierPath(p); setResults({}); }
-  }, []);
-
-  const { isOver } = useTauriDrop(dropRef, handlePaths);
-
-  const handleClick = async () => {
-    const p = await pickCarrier();
-    if (p) { setCarrierPath(p); setResults({}); }
-  };
-
-
-  const resultList = TEST_CASES.map((tc) => results[tc.id]);
-  const passed  = resultList.filter((r) => r?.status === 'pass').length;
-  const failed  = resultList.filter((r) => r?.status === 'fail' || r?.status === 'error').length;
-  const running = resultList.filter((r) => r?.status === 'running').length;
-  const done    = passed + failed;
-  const total   = TEST_CASES.length;
-
-  const handleRun = async () => {
-    if (!carrierPath || isRunning) return;
-    abortRef.current = false;
-    setIsRunning(true);
-    setCurrentId(null);
-
-
-    const init: Results = {};
-    TEST_CASES.forEach((tc) => { init[tc.id] = { status: 'idle' }; });
-    setResults(init);
-
-
-    let payloadPath: string;
+const useBench = create<BenchState>()((set, get) => ({
+  path: null,
+  info: null,
+  error: null,
+  running: false,
+  stop: false,
+  results: {},
+  patch: (p) => set(p),
+  choose: async (path) => {
+    set({ path, info: null, error: null, results: {} });
     try {
-      payloadPath = await invoke<string>('write_temp_text', { content: TEST_PAYLOAD });
-    } catch (e: any) {
-      setIsRunning(false);
-      return;
+      set({ info: await api.analyze(path) });
+    } catch (e) {
+      set({ error: errorText(e) });
     }
-
-    for (const tc of TEST_CASES) {
-      if (abortRef.current) break;
-
-      setCurrentId(tc.id);
-      setResults((prev) => ({ ...prev, [tc.id]: { status: 'running' } }));
-
-      const password   = randomPassword();
-      const encodedPath = await invoke<string>('create_temp_path', { ext: 'png' });
-      const decodedPath = await invoke<string>('create_temp_path', { ext: 'txt' });
-      const tStart     = performance.now();
-      let encodeMs = 0;
-
+  },
+  run: async () => {
+    const { path, info, running } = get();
+    if (!path || !info || running) return;
+    set({ running: true, stop: false, results: Object.fromEntries(CHECKS.map((c) => [c.id, { status: 'waiting' as Status }])) });
+    const put = (id: string, o: Outcome) => set((s) => ({ results: { ...s.results, [id]: o } }));
+    for (const c of CHECKS) {
+      if (get().stop) break;
+      put(c.id, { status: 'running' });
+      const out = await api.tempPath(info.kind === 'image' ? 'png' : 'wav');
+      const pw = password();
+      let encodeMs: number | undefined;
       try {
-
-        const tEncode = performance.now();
-        await tauriApi.encodeFile({
-          carrier_path: carrierPath,
-          payload_path: payloadPath,
-          output_path:  encodedPath,
-          algorithm:    tc.algorithm as any,
-          encryption:   tc.encryption as any,
-          password,
-          lsb_bits:     tc.lsb_bits,
-          shuffle_seed: tc.shuffle_seed,
-          strip_exif:   tc.strip_exif,
-        });
-        encodeMs = Math.round(performance.now() - tEncode);
-
-
-        const tDecode = performance.now();
-        await tauriApi.decodeFile({
-          carrier_path: encodedPath,
-          output_path:  decodedPath,
-          password,
-          shuffle_seed: tc.shuffle_seed,
-        });
-        const decodeMs = Math.round(performance.now() - tDecode);
-
-
-        const decoded = await invoke<string>('read_text_file', { path: decodedPath });
-        const ok = decoded === TEST_PAYLOAD;
-
-        setResults((prev) => ({
-          ...prev,
-          [tc.id]: {
-            status:   ok ? 'pass' : 'fail',
-            encodeMs,
-            decodeMs,
-            totalMs:  Math.round(performance.now() - tStart),
-            password,
-            error:    ok ? undefined : `Payload mismatch — got: "${decoded.slice(0, 60)}"`,
-          },
-        }));
-      } catch (e: any) {
-        setResults((prev) => ({
-          ...prev,
-          [tc.id]: {
-            status:   'error',
-            encodeMs,
-            totalMs:  Math.round(performance.now() - tStart),
-            password,
-            error:    e?.message ?? String(e),
-          },
-        }));
+        const t0 = performance.now();
+        await api.encode(
+          { carrier_path: path, output_path: out, payload: { kind: 'text', text: PAYLOAD }, cipher: c.cipher, password: pw, bits: c.bits, seed: c.seed },
+          () => undefined,
+        );
+        encodeMs = Math.round(performance.now() - t0);
+        const t1 = performance.now();
+        if (c.expect === 'roundtrip') {
+          const r = await api.decode({ carrier_path: out, password: pw, seed: c.seed }, () => undefined);
+          const decodeMs = Math.round(performance.now() - t1);
+          const ok = r.preview.kind === 'text' && r.preview.text === PAYLOAD && r.cipher === c.cipher && r.bits === c.bits;
+          put(c.id, { status: ok ? 'pass' : 'fail', encodeMs, decodeMs, note: ok ? undefined : 'The decoded text did not match' });
+        } else {
+          const wrong = c.expect === 'wrong-password' ? { password: `${pw}x`, seed: c.seed } : { password: pw, seed: null };
+          try {
+            await api.decode({ carrier_path: out, ...wrong }, () => undefined);
+            put(c.id, { status: 'fail', encodeMs, note: 'It opened anyway' });
+          } catch (e) {
+            const decodeMs = Math.round(performance.now() - t1);
+            const msg = errorText(e);
+            const ok = msg.startsWith('Nothing opened');
+            put(c.id, { status: ok ? 'pass' : 'fail', encodeMs, decodeMs, note: ok ? undefined : msg });
+          }
+        }
+      } catch (e) {
+        put(c.id, { status: 'fail', encodeMs, note: errorText(e) });
       } finally {
-        try { await invoke('remove_file', { path: encodedPath }); } catch {  }
-        try { await invoke('remove_file', { path: decodedPath }); } catch {  }
+        await api.forgetRevealed().catch(() => undefined);
+        await api.removeTemp(out).catch(() => undefined);
       }
     }
+    set({ running: false });
+  },
+}));
 
-    try { await invoke('remove_file', { path: payloadPath }); } catch {  }
-    setCurrentId(null);
-    setIsRunning(false);
+function ms(v: number | undefined): string {
+  if (v == null) return '';
+  return v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v} ms`;
+}
+
+export function TestBenchPage() {
+  const s = useBench();
+  const well = useRef<HTMLDivElement>(null);
+  const over = useDropTarget(well, (paths) => paths[0] && !s.running && void s.choose(paths[0]));
+  const list = CHECKS.map((c) => s.results[c.id]);
+  const passed = list.filter((r) => r?.status === 'pass').length;
+  const failed = list.filter((r) => r?.status === 'fail').length;
+  const started = list.some(Boolean);
+  const done = passed + failed;
+
+  const choose = async () => {
+    const p = await pickCarrier();
+    if (p) await s.choose(p);
   };
 
-  const handleAbort = () => { abortRef.current = true; };
-
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    const lines: string[] = [];
-    const ts = new Date().toISOString();
-    lines.push(`ZStego Test Bench Results — ${ts}`);
-    lines.push(`Carrier: ${carrierPath ?? 'unknown'}`);
-    lines.push(`Payload: "${TEST_PAYLOAD}"`);
-    lines.push(`Tests: ${passed} passed / ${failed} failed / ${total} total`);
-    lines.push('');
-
-    for (const group of GROUPS) {
-      lines.push(`── ${group} ──`);
-      for (const tc of TEST_CASES.filter((t) => t.group === group)) {
-        const r = results[tc.id];
-        if (!r || r.status === 'idle') continue;
-        const status  = r.status.toUpperCase().padEnd(7);
-        const timing  = r.totalMs !== undefined ? fmt(r.totalMs).padStart(7) : '      —';
-        const enc     = r.encodeMs !== undefined ? `enc ${fmt(r.encodeMs)}` : '';
-        const dec     = r.decodeMs !== undefined ? `dec ${fmt(r.decodeMs)}` : '';
-        const pw      = r.password ? `pw: ${r.password}` : '';
-        const err     = r.error    ? `  !! ${r.error}`   : '';
-        lines.push(`  ${status} ${timing}  ${tc.label.padEnd(48)} ${[enc, dec, pw].filter(Boolean).join('  ')}${err}`);
+  const copy = () => {
+    const lines = [`Z-Stego test bench, ${new Date().toISOString()}`, `Carrier: ${s.path}`, `${passed} passed, ${failed} failed, ${CHECKS.length} checks`, ''];
+    for (const g of GROUPS) {
+      lines.push(g);
+      for (const c of CHECKS.filter((x) => x.group === g)) {
+        const r = s.results[c.id];
+        if (!r || r.status === 'waiting') continue;
+        lines.push(`  ${r.status === 'pass' ? 'pass' : r.status === 'fail' ? 'FAIL' : r.status}  ${c.label}  ${ms(r.encodeMs)} ${ms(r.decodeMs)}${r.note ? `  ${r.note}` : ''}`);
       }
       lines.push('');
     }
-
-    await navigator.clipboard.writeText(lines.join('\n'));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    navigator.clipboard
+      .writeText(lines.join('\n'))
+      .then(() => toast.ok('Results copied'))
+      .catch(() => toast.error('Could not copy the results'));
   };
 
-  const hasResults = Object.keys(results).length > 0;
-  const hasFinishedResults = hasResults && !isRunning && done > 0;
-  const progressPct = total > 0 ? Math.round((done / total) * 100) : 0;
+  useKeys({
+    'mod+o': () => !s.running && void choose(),
+    'mod+Enter': () => void s.run(),
+  });
 
   return (
-    <div className="page">
-      <div className="page-header">
-        <h1 className="page-title">Test Bench</h1>
-        <p className="page-subtitle">Automated roundtrip verification — every algorithm, encryption, and option combination</p>
-      </div>
-
-
-      <div className="card" style={{ padding: 'var(--space-4)', display: 'flex', gap: 'var(--space-4)', alignItems: 'center', flexWrap: 'wrap' }}>
-        <div
-          ref={dropRef}
-          className={`dropzone dropzone-sm ${isOver ? 'dropzone-active' : ''} ${carrierPath ? 'dropzone-filled' : ''}`}
-          onClick={handleClick}
-          onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && handleClick()}
-          role="button"
-          tabIndex={0}
-          aria-label={carrierPath ? `Carrier: ${basename(carrierPath)}. Click to change` : 'Click or drop carrier image to test with'}
-          style={{ cursor: 'pointer', flex: '1 1 260px', minHeight: 72, minWidth: 0 }}
-        >
-          <div className="dropzone-empty">
-            {carrierPath ? (
-              <>
-                <CarrierIcon />
-                <span style={{ fontSize: 'var(--font-size-sm)', fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }} title={carrierPath}>
-                  {basename(carrierPath)}
-                </span>
-                <span className="dropzone-sub">Click or drop to replace</span>
-              </>
-            ) : (
-              <>
-                <CarrierIcon dim />
-                <span className="dropzone-hint">{isOver ? 'Drop carrier here' : 'Drop carrier image to test'}</span>
-                <span className="dropzone-sub">PNG or BMP recommended · larger image = more test capacity</span>
-              </>
-            )}
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)', flexShrink: 0 }}>
-          <div style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-muted)', marginBottom: 2 }}>
-            <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>{total}</span> test cases ·{' '}
-            payload: <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>"{TEST_PAYLOAD.slice(0, 24)}…"</span>
-          </div>
-          <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
-            {isRunning ? (
-              <button className="btn btn-danger btn-md" onClick={handleAbort} style={{ minWidth: 130 }}>
-                <StopIcon /> Abort
-              </button>
-            ) : (
-              <button className="btn btn-primary btn-md" onClick={handleRun} disabled={!carrierPath} style={{ minWidth: 130 }}>
-                <PlayIcon /> Run All Tests
-              </button>
-            )}
-            {hasFinishedResults && (
-              <button className="btn btn-secondary btn-md" onClick={handleCopy} style={{ minWidth: 110 }}>
-                <CopyIcon /> {copied ? 'Copied!' : 'Copy Results'}
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-
-      <AnimatePresence>
-        {hasResults && (
-          <motion.div
-            className="card"
-            style={{ padding: 'var(--space-4)', display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', gap: 'var(--space-4)', fontSize: 'var(--font-size-sm)' }}>
-                <span style={{ color: 'var(--accent-success)', fontWeight: 600 }}>✓ {passed} passed</span>
-                {failed > 0 && <span style={{ color: 'var(--accent-danger)', fontWeight: 600 }}>✕ {failed} failed</span>}
-                {running > 0 && <span style={{ color: 'var(--accent-primary)' }}>⟳ running</span>}
-                <span style={{ color: 'var(--text-muted)' }}>{done}/{total}</span>
-              </div>
-              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--font-size-sm)', color: isRunning ? 'var(--accent-primary)' : done === total ? 'var(--accent-success)' : 'var(--text-muted)' }}>
-                {progressPct}%
-              </span>
-            </div>
-            <div style={{ height: 6, background: 'var(--bg-input)', borderRadius: 'var(--radius-full)', overflow: 'hidden' }}>
-              <motion.div
-                style={{ height: '100%', borderRadius: 'var(--radius-full)', background: failed > 0 ? 'linear-gradient(90deg, var(--accent-success), var(--accent-danger))' : 'linear-gradient(90deg, var(--accent-primary), var(--accent-success))', originX: 0 }}
-                animate={{ width: `${progressPct}%` }}
-                transition={{ duration: 0.3, ease: 'easeOut' }}
-              />
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-
-      <AnimatePresence>
-        {hasResults && (
-          <motion.div
-            style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-          >
-            {GROUPS.map((group) => {
-              const cases = TEST_CASES.filter((tc) => tc.group === group);
-              return (
-                <div key={group} className="card" style={{ overflow: 'hidden' }}>
-                  <div style={{ padding: 'var(--space-3) var(--space-4)', borderBottom: '1px solid var(--border-subtle)', background: 'var(--bg-elevated)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <span style={{ fontSize: 'var(--font-size-xs)', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.07em' }}>{group}</span>
-                    <span style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-                      {cases.filter((tc) => results[tc.id]?.status === 'pass').length}/{cases.length}
-                    </span>
-                  </div>
-                  <div>
-                    {cases.map((tc, i) => {
-                      const r = results[tc.id];
-                      const isCurrentlyRunning = currentId === tc.id;
-                      return (
-                        <motion.div
-                          key={tc.id}
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: '1fr auto auto auto auto',
-                            gap: 'var(--space-3)',
-                            alignItems: 'center',
-                            padding: 'var(--space-3) var(--space-4)',
-                            borderBottom: i < cases.length - 1 ? '1px solid var(--border-subtle)' : 'none',
-                            background: isCurrentlyRunning ? 'color-mix(in srgb, var(--accent-primary) 5%, transparent)' : 'transparent',
-                            transition: 'background 0.2s',
-                            minWidth: 0,
-                          }}
-                          animate={isCurrentlyRunning ? { opacity: [1, 0.7, 1] } : { opacity: 1 }}
-                          transition={isCurrentlyRunning ? { duration: 1.2, repeat: Infinity } : {}}
-                        >
-
-                          <span style={{ fontSize: 'var(--font-size-sm)', color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
-                            {tc.label}
-                          </span>
-
-
-                          <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)', whiteSpace: 'nowrap', textAlign: 'right' }}>
-                            {r?.encodeMs !== undefined ? (
-                              <span title={`Encode ${fmt(r.encodeMs)} · Decode ${fmt(r.decodeMs)}`}>
-                                {fmt(r.totalMs)}
-                              </span>
-                            ) : '—'}
-                          </span>
-
-
-                          <span
-                            style={{ fontSize: 10, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)', whiteSpace: 'nowrap', maxWidth: 130, overflow: 'hidden', textOverflow: 'ellipsis' }}
-                            title={r?.password ?? ''}
-                          >
-                            {r?.password ?? ''}
-                          </span>
-
-
-                          <span
-                            style={{ fontSize: 11, color: 'var(--accent-danger)', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                            title={r?.error ?? ''}
-                          >
-                            {r?.error ?? ''}
-                          </span>
-
-
-                          <StatusBadge status={r?.status ?? 'idle'} />
-                        </motion.div>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-
-      {!hasResults && (
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 'var(--space-3)', padding: 'var(--space-8)', color: 'var(--text-muted)', textAlign: 'center' }}>
-          <FlaskIcon />
-          <p style={{ fontSize: 'var(--font-size-md)', color: 'var(--text-muted)' }}>
-            {carrierPath ? 'Click "Run All Tests" to start the automated roundtrip verification.' : 'Drop a carrier image above, then run the tests.'}
+    <div className="page-scroll">
+      <div className="bench">
+        <div className="page-head">
+          <h1 className="page-title">Test bench</h1>
+          <p className="page-lede">
+            Runs {CHECKS.length} real encode and decode checks on a carrier you choose. Each one writes a throwaway file to the temp folder and deletes it.
           </p>
         </div>
-      )}
+
+        <div className="bench-top">
+          <div ref={well} className={`file-well ${over ? 'is-over' : ''}`}>
+            <Icon name={s.info?.kind === 'audio' ? 'wave' : 'image'} />
+            <div className="file-well-text">
+              <span className={`file-well-name ${s.path ? '' : 'is-muted'}`} title={s.path ?? undefined}>
+                {s.path ? basename(s.path) : 'Drop a carrier, or choose one'}
+              </span>
+              <span className="file-well-size num">
+                {s.error
+                  ? s.error
+                  : s.info
+                    ? `${s.info.format.toUpperCase()}, ${formatBytes(s.info.capacity[0])} of room at 1 bit`
+                    : 'Any image or recording that Encode accepts'}
+              </span>
+            </div>
+            <Button size="sm" onClick={() => void choose()} disabled={s.running}>
+              Choose
+            </Button>
+          </div>
+          <div className="bench-actions">
+            {s.running ? (
+              <Button variant="secondary" size="lg" icon="stop" onClick={() => s.patch({ stop: true })} disabled={s.stop}>
+                {s.stop ? 'Stopping after this check' : 'Stop'}
+              </Button>
+            ) : (
+              <Button variant="primary" size="lg" icon="play" kbd="Ctrl Enter" disabled={!s.info} onClick={() => void s.run()}>
+                Run {CHECKS.length} checks
+              </Button>
+            )}
+            {started && !s.running && (
+              <Button variant="quiet" icon="copy" onClick={copy}>
+                Copy results
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {started ? (
+          <>
+            <div className="bench-summary" aria-live="polite">
+              <div className="ticks" aria-hidden="true">
+                {CHECKS.map((c) => (
+                  <i key={c.id} className={`tick tick-${s.results[c.id]?.status ?? 'waiting'}`} />
+                ))}
+              </div>
+              <p className="num">
+                {s.running ? `Running check ${Math.min(done + 1, CHECKS.length)} of ${CHECKS.length}` : `${done} of ${CHECKS.length} checks ran`}.{' '}
+                <span className="ok-text">{passed} passed</span>
+                {failed > 0 && (
+                  <>
+                    , <span className="danger-text">{failed} failed</span>
+                  </>
+                )}
+                .
+              </p>
+            </div>
+            <div className="bench-groups">
+              {GROUPS.map((g) => {
+                const cases = CHECKS.filter((c) => c.group === g);
+                const ok = cases.filter((c) => s.results[c.id]?.status === 'pass').length;
+                return (
+                  <section key={g} className="bench-group">
+                    <h2 className="bench-group-title">
+                      {g}
+                      <span className="num">
+                        {ok} of {cases.length}
+                      </span>
+                    </h2>
+                    {cases.map((c) => {
+                      const r = s.results[c.id] ?? { status: 'waiting' };
+                      return (
+                        <div key={c.id} className={`bench-row is-${r.status}`}>
+                          <span className="bench-state">
+                            {r.status === 'pass' && <Icon name="check" />}
+                            {r.status === 'fail' && <Icon name="x" />}
+                            {r.status === 'running' && <Icon name="spinner" className="spin" />}
+                            {r.status === 'waiting' && <i className="bench-dot" />}
+                          </span>
+                          <span className="bench-label">{c.label}</span>
+                          {r.note && (
+                            <span className="bench-note selectable" title={r.note}>
+                              {r.note}
+                            </span>
+                          )}
+                          <span className="bench-time mono num">
+                            {r.encodeMs != null && `${ms(r.encodeMs)} + ${ms(r.decodeMs)}`}
+                          </span>
+                          <span className="bench-cipher">{cipherLabel(c.cipher)}</span>
+                        </div>
+                      );
+                    })}
+                  </section>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <div className="bench-empty">
+            <Empty icon="flask" title={s.info ? 'Ready to run' : 'Pick a carrier to test with'}>
+              <p>
+                {s.info
+                  ? `Each check hides a short message, reads the saved file back with the right password and compares the text. The last two make sure a wrong password or a missing seed opens nothing.`
+                  : 'A small PNG or a few seconds of WAV is enough. Larger files make every check slower.'}
+              </p>
+            </Empty>
+          </div>
+        )}
+      </div>
     </div>
-  );
-}
-
-
-function PlayIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
-      <polygon points="3,2 12,7 3,12" fill="currentColor"/>
-    </svg>
-  );
-}
-
-function StopIcon() {
-  return (
-    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" style={{ flexShrink: 0 }}>
-      <rect x="1" y="1" width="10" height="10" rx="2" fill="currentColor"/>
-    </svg>
-  );
-}
-
-function SpinnerIcon() {
-  return (
-    <span style={{ display: 'inline-block', width: 8, height: 8, border: '1.5px solid currentColor', borderTopColor: 'transparent', borderRadius: '50%', animation: 'spin 0.6s linear infinite', flexShrink: 0 }} />
-  );
-}
-
-function CarrierIcon({ dim }: { dim?: boolean }) {
-  return (
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" style={{ color: dim ? 'var(--text-muted)' : 'var(--accent-primary)', flexShrink: 0 }}>
-      <rect x="3" y="3" width="18" height="18" rx="3" stroke="currentColor" strokeWidth="1.5"/>
-      <circle cx="8.5" cy="8.5" r="1.5" fill="currentColor"/>
-      <path d="M3 15l5-5 4 4 3-3 6 6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-    </svg>
-  );
-}
-
-function CopyIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
-      <rect x="5" y="5" width="9" height="9" rx="1.5" stroke="currentColor" strokeWidth="1.5"/>
-      <path d="M11 5V3.5A1.5 1.5 0 009.5 2H3.5A1.5 1.5 0 002 3.5v6A1.5 1.5 0 003.5 11H5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
-    </svg>
-  );
-}
-
-function FlaskIcon() {
-  return (
-    <svg width="40" height="40" viewBox="0 0 40 40" fill="none" style={{ color: 'var(--text-muted)', opacity: 0.4 }}>
-      <path d="M15 4v14L6 32a4 4 0 003.5 6h21A4 4 0 0034 32L25 18V4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
-      <path d="M13 4h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
-      <circle cx="14" cy="28" r="2" fill="currentColor" opacity="0.5"/>
-      <circle cx="22" cy="33" r="1.5" fill="currentColor" opacity="0.5"/>
-    </svg>
   );
 }

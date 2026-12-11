@@ -1,164 +1,171 @@
-use crate::{
-    formats::{image as img, wav, CarrierFormat},
-    header::{AlgoId, CryptoId, PayloadHeader, HEADER_SIZE},
-    stego::lsb::LsbEngine,
-    stego::StegoEngine,
-    state::AppState,
-};
-use anyhow::Result;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine as _;
+use anyhow::{bail, Result};
 use serde::Serialize;
-use tauri::State;
+use std::path::Path;
+use tauri::ipc::Response;
+
+use crate::formats::{Carrier, CarrierFormat};
+use crate::stego::{container, legacy};
+
+#[derive(Debug, Serialize)]
+pub struct LegacyPeek {
+    pub cipher: String,
+    pub bits: u8,
+    pub payload_bytes: u64,
+}
 
 #[derive(Debug, Serialize)]
 pub struct CarrierInfo {
+    pub kind: String,
     pub format: String,
+    pub file_bytes: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
-    pub sample_count: Option<u64>,
+    pub layout: Option<String>,
     pub sample_rate: Option<u32>,
-    pub capacity_1bit: u64,
-    pub capacity_2bit: u64,
-    pub capacity_4bit: u64,
-    pub thumbnail: Option<String>,
+    pub channels: Option<u16>,
+    pub bits_per_sample: Option<u16>,
+    pub frames: Option<u64>,
+    pub slots: u64,
+    pub capacity: [u64; 4],
+    pub legacy: Option<LegacyPeek>,
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || f().map_err(|e| e.to_string())).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn analyze_carrier(
-    path: String,
-    _state: State<'_, AppState>,
-) -> Result<CarrierInfo, String> {
-    analyze_inner(path).await.map_err(|e| e.to_string())
+pub async fn analyze_carrier(path: String) -> Result<CarrierInfo, String> {
+    blocking(move || analyze(Path::new(&path))).await
 }
 
-
-#[derive(Debug, Serialize)]
-pub struct HeaderPeek {
-    pub algo: String,
-    pub encryption: String,
-    pub lsb_bits: u8,
-    pub payload_size: u64,
-}
-
-#[tauri::command]
-pub fn peek_header(path: String) -> Result<HeaderPeek, String> {
-    peek_header_inner(path).map_err(|e| e.to_string())
-}
-
-fn peek_header_inner(path: String) -> Result<HeaderPeek> {
-    let p = std::path::Path::new(&path);
-    let format = CarrierFormat::detect(p)?;
-    let raw: Vec<u8> = if format.is_image() {
-        let image = img::load_rgba(p)?;
-        img::to_raw_rgba(&image)
-    } else {
-        let wav_data = wav::load_wav(p)?;
-        wav_data.samples.iter().flat_map(|&s| (s as i16).to_le_bytes()).collect()
+pub fn analyze(path: &Path) -> Result<CarrierInfo> {
+    let (format, carrier) = Carrier::load(path)?;
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let slots = carrier.slot_count();
+    let capacity = [1u8, 2, 3, 4].map(|b| container::capacity(slots, b) as u64);
+    let legacy =
+        legacy::peek(&carrier, "").map(|h| LegacyPeek { cipher: h.cipher.id().into(), bits: h.bits, payload_bytes: h.payload_size });
+    let mut info = CarrierInfo {
+        kind: if format.is_image() { "image" } else { "audio" }.into(),
+        format: format.id().into(),
+        file_bytes,
+        width: None,
+        height: None,
+        layout: None,
+        sample_rate: None,
+        channels: None,
+        bits_per_sample: None,
+        frames: None,
+        slots: slots as u64,
+        capacity,
+        legacy,
     };
-    let engine = LsbEngine::new(1, None);
-    let header_bytes = engine.extract(&raw, HEADER_SIZE)?;
-    let header = PayloadHeader::from_bytes(&header_bytes)?;
-    let algo = match header.algo {
-        AlgoId::Lsb    => "LSB",
-        AlgoId::Dct    => "DCT",
-        AlgoId::Phase  => "Phase Coding",
-        AlgoId::Echo   => "Echo Hiding",
-        AlgoId::Spread => "Spread Spectrum",
-    }.to_string();
-    let encryption = match header.crypto {
-        CryptoId::AesGcm => "AES-256-GCM",
-        CryptoId::ChaCha => "ChaCha20-Poly1305",
-    }.to_string();
-    Ok(HeaderPeek { algo, encryption, lsb_bits: header.lsb_bits, payload_size: header.payload_size })
-}
-
-
-#[derive(Debug, Serialize)]
-pub struct FilePreview {
-    pub kind: String,
-    pub data: String,
+    match &carrier {
+        Carrier::Image(img) => {
+            info.width = Some(img.width);
+            info.height = Some(img.height);
+            info.layout = Some(img.layout.name().into());
+        }
+        Carrier::Audio(a) => {
+            info.sample_rate = Some(a.sample_rate);
+            info.channels = Some(a.channels);
+            info.bits_per_sample = Some(a.bits);
+            info.frames = Some(a.frames() as u64);
+        }
+    }
+    Ok(info)
 }
 
 #[tauri::command]
-pub fn read_preview(path: String) -> Result<FilePreview, String> {
-    read_preview_inner(path).map_err(|e| e.to_string())
+pub async fn read_pixels(path: String) -> Result<Response, String> {
+    let bytes = blocking(move || pixels(Path::new(&path))).await?;
+    Ok(Response::new(bytes))
 }
 
-fn read_preview_inner(path: String) -> Result<FilePreview> {
-    let p = std::path::Path::new(&path);
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    let bytes = std::fs::read(p).map_err(anyhow::Error::from)?;
-    let image_exts = ["png", "jpg", "jpeg", "bmp", "gif", "webp"];
-    if image_exts.contains(&ext.as_str()) {
-        return Ok(FilePreview { kind: "image".into(), data: B64.encode(&bytes) });
+pub fn pixels(path: &Path) -> Result<Vec<u8>> {
+    if !CarrierFormat::detect(path)?.is_image() {
+        bail!("This is not an image.");
     }
-    if let Ok(text) = std::str::from_utf8(&bytes) {
-        let preview = if text.len() > 8192 { &text[..8192] } else { text };
-        return Ok(FilePreview { kind: "text".into(), data: preview.to_string() });
-    }
-    let hex_bytes = &bytes[..bytes.len().min(128)];
-    let hex = hex_bytes.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
-    Ok(FilePreview { kind: "hex".into(), data: hex })
+    let (_, carrier) = Carrier::load(path)?;
+    let Carrier::Image(img) = carrier else { bail!("This is not an image.") };
+    let rgba = img.to_rgba();
+    let mut out = Vec::with_capacity(8 + rgba.len());
+    out.extend_from_slice(&img.width.to_le_bytes());
+    out.extend_from_slice(&img.height.to_le_bytes());
+    out.extend_from_slice(&rgba);
+    Ok(out)
 }
 
+#[derive(Debug, Serialize)]
+pub struct Waveform {
+    pub frames: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub peaks: Vec<[f32; 2]>,
+}
 
-async fn analyze_inner(path: String) -> Result<CarrierInfo> {
-    let p = std::path::Path::new(&path);
-    let format = CarrierFormat::detect(p)?;
+#[tauri::command]
+pub async fn read_waveform(path: String, buckets: u32) -> Result<Waveform, String> {
+    blocking(move || waveform(Path::new(&path), buckets as usize)).await
+}
 
-    if format.is_image() {
-        let image = img::load_rgba(p)?;
-        let raw_len = (image.width() * image.height() * 4) as usize;
-        let cap1 = LsbEngine::new(1, None).capacity(raw_len) as u64;
-        let cap2 = LsbEngine::new(2, None).capacity(raw_len) as u64;
-        let cap4 = LsbEngine::new(4, None).capacity(raw_len) as u64;
-        let thumb = img::thumbnail_base64(p).ok();
-        Ok(CarrierInfo {
-            format: format!("{:?}", format).to_lowercase(),
-            width: Some(image.width()),
-            height: Some(image.height()),
-            sample_count: None,
-            sample_rate: None,
-            capacity_1bit: cap1,
-            capacity_2bit: cap2,
-            capacity_4bit: cap4,
-            thumbnail: thumb,
-        })
-    } else if matches!(format, CarrierFormat::Wav) {
-        let wav_data = wav::load_wav(p)?;
-        let raw_len = wav_data.samples.len() * 2;
-        let cap1 = LsbEngine::new(1, None).capacity(raw_len) as u64;
-        let cap2 = LsbEngine::new(2, None).capacity(raw_len) as u64;
-        let cap4 = LsbEngine::new(4, None).capacity(raw_len) as u64;
-        Ok(CarrierInfo {
-            format: "wav".into(),
-            width: None,
-            height: None,
-            sample_count: Some(wav_data.samples.len() as u64),
-            sample_rate: Some(wav_data.spec.sample_rate),
-            capacity_1bit: cap1,
-            capacity_2bit: cap2,
-            capacity_4bit: cap4,
-            thumbnail: None,
-        })
-    } else {
-
-        let audio = crate::formats::audio_decode::decode_audio(p)?;
-        let raw_len = audio.samples.len() * 4;
-        let cap1 = LsbEngine::new(1, None).capacity(raw_len) as u64;
-        let cap2 = LsbEngine::new(2, None).capacity(raw_len) as u64;
-        let cap4 = LsbEngine::new(4, None).capacity(raw_len) as u64;
-        Ok(CarrierInfo {
-            format: format!("{:?}", format).to_lowercase(),
-            width: None,
-            height: None,
-            sample_count: Some(audio.samples.len() as u64),
-            sample_rate: Some(audio.sample_rate),
-            capacity_1bit: cap1,
-            capacity_2bit: cap2,
-            capacity_4bit: cap4,
-            thumbnail: None,
-        })
+pub fn waveform(path: &Path, buckets: usize) -> Result<Waveform> {
+    let (_, carrier) = Carrier::load(path)?;
+    let Carrier::Audio(a) = carrier else { bail!("This is not an audio file.") };
+    let buckets = buckets.clamp(16, 4096);
+    let frames = a.frames();
+    let ch = a.channels.max(1) as usize;
+    let scale = a.full_scale();
+    let mut peaks = vec![[0f32, 0f32]; buckets.min(frames.max(1))];
+    let n = peaks.len();
+    for f in 0..frames {
+        let b = f * n / frames.max(1);
+        for c in 0..ch {
+            let v = a.samples[f * ch + c] as f32 / scale;
+            let p = &mut peaks[b];
+            p[0] = p[0].min(v);
+            p[1] = p[1].max(v);
+        }
     }
+    Ok(Waveform { frames: frames as u64, sample_rate: a.sample_rate, channels: a.channels, peaks })
+}
+
+#[derive(Debug, Serialize)]
+pub struct AudioDiff {
+    pub frames: u64,
+    pub samples: u64,
+    pub changed: u64,
+    pub max_change: u32,
+    pub buckets: Vec<u32>,
+}
+
+#[tauri::command]
+pub async fn compare_audio(original: String, other: String, buckets: u32) -> Result<AudioDiff, String> {
+    blocking(move || audio_diff(Path::new(&original), Path::new(&other), buckets as usize)).await
+}
+
+pub fn audio_diff(a: &Path, b: &Path, buckets: usize) -> Result<AudioDiff> {
+    let (_, ca) = Carrier::load(a)?;
+    let (_, cb) = Carrier::load(b)?;
+    let (Carrier::Audio(x), Carrier::Audio(y)) = (ca, cb) else { bail!("Pick two audio files to compare.") };
+    if x.channels != y.channels || x.samples.len() != y.samples.len() {
+        bail!("These two files have a different length or channel count, so they are not the same recording.");
+    }
+    let frames = x.frames();
+    let ch = x.channels.max(1) as usize;
+    let n = buckets.clamp(16, 4096).min(frames.max(1));
+    let mut out = vec![0u32; n];
+    let mut changed = 0u64;
+    let mut max_change = 0u32;
+    for (i, (p, q)) in x.samples.iter().zip(&y.samples).enumerate() {
+        let d = (*p as i64 - *q as i64).unsigned_abs() as u32;
+        if d > 0 {
+            changed += 1;
+            max_change = max_change.max(d);
+            let bucket = (i / ch) * n / frames.max(1);
+            out[bucket] = out[bucket].max(d);
+        }
+    }
+    Ok(AudioDiff { frames: frames as u64, samples: x.samples.len() as u64, changed, max_change, buckets: out })
 }
