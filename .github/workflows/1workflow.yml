@@ -2,6 +2,16 @@ name: Build Installers
 
 on:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26
+          - macos-latest
   push:
     tags: ['v*.*.*']
     branches: [main]
@@ -19,6 +29,7 @@ jobs:
   linux:
     name: Linux — .deb · .rpm · .AppImage
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +111,7 @@ jobs:
   windows:
     name: Windows — .exe (NSIS) · .msi
     runs-on: windows-2025-vs2026
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
@@ -155,7 +167,8 @@ jobs:
 
   macos:
     name: macOS — aarch64 · x64 · universal DMG
-    runs-on: macos-14
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4
@@ -165,10 +178,14 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
+      - name: Xcode version
+        run: echo "XCODE_VERSION=$(xcodebuild -version | head -1 | tr -cd '[:alnum:].')" >> "$GITHUB_ENV"
+
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+          key: ${{ runner.arch }}-${{ env.XCODE_VERSION }}
           cache-on-failure: true
 
       - name: Setup pnpm
