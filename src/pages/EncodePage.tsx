@@ -1,546 +1,437 @@
-import { useState, useRef } from 'react';
-import { save } from '@tauri-apps/plugin-dialog';
-import { motion, AnimatePresence } from 'framer-motion';
-import { CarrierDropzone } from '../components/encode/CarrierDropzone';
-import { EncodeProgress } from '../components/encode/EncodeProgress';
-import { AlgorithmPicker } from '../components/encode/AlgorithmPicker';
-import { Slider } from '../components/ui/Slider';
-import { Button } from '../components/ui/Button';
-import { Tooltip } from '../components/ui/Tooltip';
-import { toast } from '../components/ui/Toast';
-import { tauriApi } from '../lib/tauri';
-import { useSessionStore } from '../store/session';
-import { useAppStore } from '../store/app';
-import { basename, formatBytes } from '../lib/utils';
-import { useTauriDrop, pickPayload } from '../lib/fileDrop';
-import { invoke } from '@tauri-apps/api/core';
+import { useLayoutEffect, useMemo, useRef } from 'react';
+import { CarrierName, Facts } from '../components/CarrierBar';
+import { Stage } from '../components/Stage';
+import { pickAnyFile, pickCarrier, pickOutput, useDropTarget } from '../lib/files';
+import { basename, formatBytes, plural } from '../lib/format';
+import { useKeys } from '../lib/keys';
+import { changesCanvas, cssColor, imageCanvas, lowBitsCanvas } from '../lib/pixels';
+import { api, CIPHERS, STAGE_TEXT, type Depth } from '../lib/tauri';
+import { enter } from '../motion/gsap';
+import { useEncode, type EncodeView } from '../store/encode';
+import { resolvedTheme, useSettings } from '../store/settings';
+import { Button, IconButton } from '../ui/Button';
+import { PasswordField, TextArea, TextField } from '../ui/Field';
+import { Icon } from '../ui/Icon';
+import { Segmented } from '../ui/Segmented';
+import { toast } from '../ui/Toast';
 
+const MIN_PASSWORD = 8;
+const DEPTHS: Depth[] = [1, 2, 3, 4];
 
-function passwordStrength(pw: string): { level: number; label: string; color: string } {
-  if (!pw) return { level: 0, label: '', color: 'transparent' };
-  let score = 0;
-  if (pw.length >= 8) score++;
-  if (pw.length >= 16) score++;
-  if (/[A-Z]/.test(pw)) score++;
-  if (/[0-9]/.test(pw)) score++;
-  if (/[^A-Za-z0-9]/.test(pw)) score++;
-  const levels = [
-    { level: 1, label: 'Weak',   color: 'var(--accent-danger)' },
-    { level: 2, label: 'Fair',   color: 'var(--accent-warning)' },
-    { level: 3, label: 'Good',   color: 'var(--accent-warning)' },
-    { level: 4, label: 'Strong', color: 'var(--accent-success)' },
-    { level: 5, label: 'Strong', color: 'var(--accent-success)' },
-  ];
-  return levels[Math.min(score, 4)];
+export function seedError(seed: string): string | null {
+  if ([...seed].length > 128) return 'Keep the seed under 128 characters.';
+  if (/\p{Cc}/u.test(seed)) return 'The seed cannot contain control characters.';
+  return null;
 }
 
-
-function CapacityArc({ pct }: { pct: number }) {
-  const r = 38;
-  const cx = 50;
-  const cy = 54;
-  const startAngle = 135 * (Math.PI / 180);
-  const endAngle   = 45  * (Math.PI / 180);
-  const startX = cx + r * Math.cos(startAngle);
-  const startY = cy + r * Math.sin(startAngle);
-  const endX   = cx + r * Math.cos(endAngle);
-  const endY   = cy + r * Math.sin(endAngle);
-  const trackPath = `M ${startX.toFixed(2)} ${startY.toFixed(2)} A ${r} ${r} 0 1 1 ${endX.toFixed(2)} ${endY.toFixed(2)}`;
-  const color   = pct > 85 ? 'var(--accent-danger)' : pct > 60 ? 'var(--accent-warning)' : 'var(--accent-success)';
-  const clamped = Math.min(pct, 100);
-
-  return (
-    <svg width="100" height="90" viewBox="0 0 100 90" style={{ flexShrink: 0 }}>
-      <path d={trackPath} fill="none" stroke="var(--bg-elevated)" strokeWidth="8" strokeLinecap="round" />
-      <path
-        d={trackPath}
-        fill="none"
-        stroke={color}
-        strokeWidth="8"
-        strokeLinecap="round"
-        pathLength="100"
-        strokeDasharray={`${clamped} 100`}
-        style={{ transition: 'stroke-dasharray 0.5s ease, stroke 0.3s ease' }}
-      />
-      <text x="50" y="50" textAnchor="middle" fill="var(--text-primary)" fontSize="18" fontWeight="700" fontFamily="var(--font-mono)">
-        {Math.round(clamped)}%
-      </text>
-      <text x="50" y="63" textAnchor="middle" fill="var(--text-muted)" fontSize="8" fontFamily="var(--font-ui)" letterSpacing="0.04em">
-        USED
-      </text>
-    </svg>
-  );
+function strength(pw: string): { ticks: number; text: string } {
+  const n = [...pw].length;
+  if (n === 0) return { ticks: 0, text: '' };
+  if (n < MIN_PASSWORD) return { ticks: 1, text: `${MIN_PASSWORD - n} more character${MIN_PASSWORD - n === 1 ? '' : 's'} needed` };
+  const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((r) => r.test(pw)).length;
+  const score = (n >= 12 ? 1 : 0) + (n >= 16 ? 1 : 0) + (classes >= 3 ? 1 : 0);
+  if (score >= 2) return { ticks: 4, text: 'Strong' };
+  if (score === 1) return { ticks: 3, text: 'Good' };
+  return { ticks: 2, text: 'Fair. A longer passphrase is harder to guess.' };
 }
-
-
-const QUALITY_MAP: Record<string, Record<number, string>> = {
-  lsb: { 1: 'Imperceptible', 2: 'Minimal', 3: 'Low', 4: 'Visible' },
-};
-
-function getQuality(algo: string, bits: number): { label: string; color: string } {
-  const label = QUALITY_MAP[algo]?.[bits] ?? 'Imperceptible';
-  const color = label === 'Visible'  ? 'var(--accent-danger)'
-    : label === 'Low'     ? 'var(--accent-warning)'
-    : label === 'Minimal' ? 'var(--accent-warning)'
-    : 'var(--accent-success)';
-  return { label, color };
-}
-
-
-function CapMiniBar({ info }: { info: { capacity_1bit: number; capacity_2bit: number; capacity_4bit: number } }) {
-  const max = info.capacity_4bit || 1;
-  return (
-    <div className="cap-bars">
-      {[
-        { label: '1-bit', cap: info.capacity_1bit },
-        { label: '2-bit', cap: info.capacity_2bit },
-        { label: '4-bit', cap: info.capacity_4bit },
-      ].map(({ label, cap }) => (
-        <div key={label} className="cap-bar-row">
-          <span className="cap-bar-label">{label}</span>
-          <div className="cap-bar-track">
-            <div className="cap-bar-fill" style={{ width: `${(cap / max) * 100}%` }} />
-          </div>
-          <span className="cap-bar-val">{formatBytes(cap)}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-
-function PayloadSection() {
-  const { payloadPath, payloadSize, setPayload, textPayload, setTextPayload } = useSessionStore();
-  const [mode, setMode] = useState<'file' | 'text'>('file');
-  const ref = useRef<HTMLDivElement>(null);
-
-  const handlePaths = async (paths: string[]) => {
-    const path = paths[0];
-    if (!path) return;
-    let size = 0;
-    try { size = await invoke<number>('get_file_size', { path }); } catch {  }
-    setPayload(path, size);
-  };
-
-  const { isOver } = useTauriDrop(ref, handlePaths);
-
-  const handleClick = async () => {
-    const path = await pickPayload();
-    if (path) await handlePaths([path]);
-  };
-
-  const byteCount = new TextEncoder().encode(textPayload).length;
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-      <div className="encode-section-header">
-        <span className="encode-section-title">Payload</span>
-        <div className="payload-tabs" role="tablist" aria-label="Payload input mode">
-          <button role="tab" aria-selected={mode === 'file'} className={`payload-tab ${mode === 'file' ? 'payload-tab-active' : ''}`} onClick={() => setMode('file')}>File</button>
-          <button role="tab" aria-selected={mode === 'text'} className={`payload-tab ${mode === 'text' ? 'payload-tab-active' : ''}`} onClick={() => setMode('text')}>Text</button>
-        </div>
-      </div>
-
-      <AnimatePresence mode="wait">
-        {mode === 'file' ? (
-          <motion.div key="file" style={{ flex: 1 }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
-            <div
-              ref={ref}
-              className={`dropzone ${isOver ? 'dropzone-active' : ''} ${payloadPath ? 'dropzone-filled' : ''}`}
-              onClick={handleClick}
-              onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && handleClick()}
-              role="button"
-              tabIndex={0}
-              aria-label={payloadPath ? `Payload: ${basename(payloadPath)}. Click to replace` : 'Click or drop any file to use as payload'}
-              style={{ cursor: 'pointer', height: '100%', minHeight: 140 }}
-            >
-              <AnimatePresence mode="wait">
-                {payloadPath ? (
-                  <motion.div key="filled" className="dropzone-file-info" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-                    <FileIcon />
-                    <div className="dropzone-meta">
-                      <span className="dropzone-filename">{basename(payloadPath)}</span>
-                      {payloadSize != null && payloadSize > 0 && (
-                        <span style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-                          {formatBytes(payloadSize)}
-                        </span>
-                      )}
-                    </div>
-                    <span className="dropzone-replace">Replace</span>
-                  </motion.div>
-                ) : (
-                  <motion.div key="empty" className="dropzone-empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-                    <FileIcon dim />
-                    <span className="dropzone-hint">{isOver ? 'Drop file here' : 'Click or drop any file'}</span>
-                    <span className="dropzone-sub">Any file type is accepted</span>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-          </motion.div>
-        ) : (
-          <motion.div key="text" style={{ flex: 1, display: 'flex', flexDirection: 'column' }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
-            <textarea
-              className="text-payload-area"
-              placeholder="Type or paste your secret message here…"
-              value={textPayload}
-              onChange={(e) => setTextPayload(e.target.value)}
-              style={{ flex: 1, minHeight: 140, resize: 'none' }}
-            />
-            <div className="text-payload-meta">
-              {textPayload.length} chars · {byteCount} bytes
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  );
-}
-
 
 export function EncodePage() {
-  const {
-    carrierPath, carrierInfo, payloadPath, payloadSize,
-    textPayload, startJob, setStep, finishEncodeJob, failJob,
-    jobStatus, encodeResult, jobError,
-  } = useSessionStore();
-  const { settings } = useAppStore();
+  const s = useEncode();
+  const loupe = useSettings((st) => st.loupe);
+  const outputDir = useSettings((st) => st.outputDir);
+  const setSettings = useSettings((st) => st.set);
+  const info = s.carrier?.info ?? null;
+  const pixels = s.carrier?.pixels ?? null;
+  const running = s.status === 'running';
 
-  const [algorithm,  setAlgorithm]  = useState(settings.default_algorithm);
-  const [encryption, setEncryption] = useState(settings.default_encryption);
-  const [lsbBits,    setLsbBits]    = useState(1);
-  const [password,   setPassword]   = useState('');
-  const [shuffleSeed, setShuffleSeed] = useState('');
-  const [stripExif,  setStripExif]  = useState(settings.strip_exif);
-  const [showPassword, setShowPassword] = useState(false);
+  const base = useMemo(() => (pixels ? imageCanvas(pixels) : null), [pixels]);
+  const low = useMemo(() => (pixels && s.view === 'low' ? lowBitsCanvas(pixels, s.bits) : null), [pixels, s.view, s.bits]);
+  const theme = useSettings((st) => resolvedTheme(st.theme));
+  const changes = useMemo(() => (pixels && s.after ? changesCanvas(pixels, s.after, cssColor('--spot'), theme === 'light') : null), [pixels, s.after, theme]);
+  const layer = s.view === 'low' ? low : s.view === 'changes' && changes ? changes.canvas : base;
 
-  const strength = passwordStrength(password);
-  const quality  = getQuality(algorithm, lsbBits);
+  const payloadBytes = s.mode === 'file' ? (s.payloadPath ? s.payloadSize + 3 + basename(s.payloadPath).length : 0) : new TextEncoder().encode(s.text).length + 3;
+  const hasPayload = s.mode === 'file' ? !!s.payloadPath : s.text.length > 0;
+  const room = info ? info.capacity[s.bits - 1] : 0;
+  const fill = room > 0 ? payloadBytes / room : 0;
+  const seedProblem = seedError(s.seed);
+  const pwShort = [...s.password].length < MIN_PASSWORD;
 
-  const effectivePayloadSize = payloadPath
-    ? (payloadSize ?? 0)
-    : new TextEncoder().encode(textPayload).length;
+  const blocker = !s.carrier
+    ? 'Add a carrier first.'
+    : !hasPayload
+      ? s.mode === 'file'
+        ? 'Choose the file to hide.'
+        : 'Write the message to hide.'
+      : pwShort
+        ? `Use a password of at least ${MIN_PASSWORD} characters.`
+        : seedProblem
+          ? seedProblem
+          : null;
 
-  const capacityBytes = carrierInfo
-    ? (lsbBits === 1 ? carrierInfo.capacity_1bit : lsbBits <= 2 ? carrierInfo.capacity_2bit : carrierInfo.capacity_4bit)
-    : 0;
-  const usedPct = capacityBytes > 0 ? Math.min((effectivePayloadSize / capacityBytes) * 100, 100) : 0;
-
-  const hasPayload = payloadPath || textPayload.trim().length > 0;
-  const canEncode  = !!carrierPath && hasPayload && password.length >= 1;
-
-  const handleEncode = async () => {
-    if (!carrierPath || !password) return;
-
-    let resolvedPayloadPath = payloadPath;
-    if (!resolvedPayloadPath) {
-      if (!textPayload.trim()) return;
-      try {
-        resolvedPayloadPath = await tauriApi.writeTempText(textPayload);
-      } catch (e: any) {
-        toast.error('Failed to prepare text payload', e?.message ?? String(e));
-        return;
-      }
-    }
-
-    const outputPath = await save({
-      defaultPath: 'output.png',
-      filters: [
-        { name: 'Images', extensions: ['png', 'bmp'] },
-        { name: 'Audio',  extensions: ['wav'] },
-      ],
-    });
-    if (!outputPath) return;
-
-    startJob();
-    try {
-      setStep('Compress', 15);
-      await new Promise((r) => setTimeout(r, 60));
-      setStep('Encrypt', 35);
-      await new Promise((r) => setTimeout(r, 60));
-      setStep('Embed', 60);
-
-      const result = await tauriApi.encodeFile({
-        carrier_path:  carrierPath,
-        payload_path:  resolvedPayloadPath,
-        output_path:   outputPath,
-        algorithm:     algorithm as any,
-        encryption:    encryption as any,
-        password,
-        lsb_bits:      lsbBits,
-        shuffle_seed:  shuffleSeed ? parseInt(shuffleSeed, 10) : null,
-        strip_exif:    stripExif,
-      });
-
-      setStep('Verify', 90);
-      await new Promise((r) => setTimeout(r, 60));
-      setStep('Complete', 100);
-      finishEncodeJob(result);
-      toast.success('Encoded', `Saved to ${result.output_path}`);
-    } catch (e: any) {
-      failJob(e?.message ?? String(e));
-      toast.error('Encoding failed', e?.message ?? String(e));
-    }
+  const openCarrier = async () => {
+    const path = await pickCarrier();
+    if (path) void s.openCarrier(path);
   };
 
-  const handleOpenFolder = async () => {
-    if (!encodeResult) return;
-    try {
-      const dir = encodeResult.output_path.substring(0, encodeResult.output_path.lastIndexOf('/')) || '/';
-      await tauriApi.openPath(dir);
-    } catch {  }
+  const clearCarrier = () => {
+    const prev = s.clearCarrier();
+    if (prev) toast.info(`Removed ${basename(prev.path)}`, undefined, { label: 'Undo', run: () => useEncode.getState().restoreCarrier(prev) });
   };
 
-  const handleCopyPath = async () => {
-    if (!encodeResult) return;
-    try {
-      await navigator.clipboard.writeText(encodeResult.output_path);
-      toast.success('Copied', 'Path copied to clipboard');
-    } catch {  }
+  const encode = async () => {
+    const st = useEncode.getState();
+    if (blocker || !st.carrier || st.status === 'running') return;
+    const out = await pickOutput(st.carrier.path, st.carrier.info, outputDir);
+    if (out) await st.run(out);
   };
+
+  useKeys({
+    'mod+o': () => void openCarrier(),
+    'mod+Enter': () => void encode(),
+    l: () => setSettings({ loupe: !loupe }),
+  });
+
+  const views: { value: EncodeView; label: string; disabled?: boolean }[] =
+    info?.kind === 'audio'
+      ? [
+          { value: 'image', label: 'Waveform' },
+          { value: 'changes', label: 'Changes', disabled: !s.audioDiff },
+        ]
+      : [
+          { value: 'image', label: 'Image' },
+          { value: 'low', label: `Low ${s.bits === 1 ? 'bit' : 'bits'}` },
+          { value: 'changes', label: 'Changes', disabled: !changes },
+        ];
+
+  const marks = s.view === 'changes' && s.audioDiff ? { buckets: s.audioDiff.buckets, max: s.audioDiff.max_change } : null;
 
   return (
-    <div className="page">
-      <div className="page-header">
-        <h1 className="page-title">Encode</h1>
-        <p className="page-subtitle">Hide an encrypted payload inside a carrier image or audio file</p>
-      </div>
-
-
-      <div className="encode-files">
-        <div className="card encode-file-card">
-          <div className="encode-section-header">
-            <span className="encode-section-title">Carrier</span>
-            {carrierInfo && (
-              <span className="encode-section-badge">{carrierInfo.format.toUpperCase()}</span>
-            )}
-          </div>
-          <CarrierDropzone />
-          {carrierInfo && <CapMiniBar info={carrierInfo} />}
+    <div className="work">
+      <div className="work-main">
+        <div className="page-head">
+          <h1 className="page-title">Encode</h1>
+          <p className="page-lede">Hide a message or a file in the low bits of an image or a sound.</p>
         </div>
-
-        <div className="card encode-file-card">
-          <PayloadSection />
-        </div>
-      </div>
-
-
-      <div className="card" style={{ padding: 'var(--space-5)' }}>
-        <div className="encode-section-header" style={{ marginBottom: 'var(--space-4)' }}>
-          <span className="encode-section-title">Algorithm &amp; Options</span>
-        </div>
-
-        <AlgorithmPicker
-          algorithm={algorithm}
-          encryption={encryption}
-          onAlgorithmChange={setAlgorithm}
-          onEncryptionChange={setEncryption}
-        />
-
-        <div className="encode-options-row">
-          {algorithm === 'lsb' && (
-            <div style={{ flex: '1 1 240px', minWidth: 0 }}>
-              <Slider
-                label="LSB Bits"
-                value={lsbBits}
-                onChange={setLsbBits}
-                min={1}
-                max={4}
-                step={1}
-                formatValue={(v) => `${v} bit${v > 1 ? 's' : ''} — ${['Imperceptible', 'Minimal', 'Low impact', 'Visible'][v - 1]}`}
-              />
-            </div>
-          )}
-
-          <Tooltip content="Randomises pixel/sample selection — must use same seed to decode" side="top">
-            <div className="form-group" style={{ flex: '0 1 160px', minWidth: 120 }}>
-              <label className="form-label">Shuffle seed</label>
-              <input
-                className="input mono"
-                type="number"
-                placeholder="None"
-                value={shuffleSeed}
-                onChange={(e) => setShuffleSeed(e.target.value)}
-              />
-            </div>
-          </Tooltip>
-
-          <div style={{ display: 'flex', alignItems: 'flex-end', paddingBottom: 2, flexShrink: 0 }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 'var(--font-size-sm)', color: 'var(--text-secondary)', userSelect: 'none' }}>
-              <input
-                type="checkbox"
-                checked={stripExif}
-                onChange={(e) => setStripExif(e.target.checked)}
-                style={{ accentColor: 'var(--accent-primary)', width: 14, height: 14 }}
-              />
-              Strip EXIF
-            </label>
-          </div>
-        </div>
-      </div>
-
-
-      <div className="card encode-action-card">
-
-        <div className="encode-password-col">
-          <div className="encode-section-header" style={{ marginBottom: 'var(--space-3)' }}>
-            <span className="encode-section-title">Encryption Password</span>
-          </div>
-          <div style={{ position: 'relative' }}>
-            <input
-              className="input input-password"
-              type={showPassword ? 'text' : 'password'}
-              placeholder="Enter encryption password…"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && canEncode && handleEncode()}
-              style={{ paddingRight: 40, width: '100%' }}
-            />
-            <button
-              onClick={() => setShowPassword(!showPassword)}
-              style={{ position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', fontSize: 13, lineHeight: 1 }}
-              tabIndex={-1}
-              aria-label={showPassword ? 'Hide password' : 'Show password'}
-            >
-              {showPassword ? '🙈' : '👁'}
-            </button>
-          </div>
-          {password.length > 0 && (
-            <div style={{ marginTop: 'var(--space-2)' }}>
-              <div className="password-strength-bar">
-                <div
-                  className="password-strength-fill"
-                  style={{ width: `${(strength.level / 5) * 100}%`, backgroundColor: strength.color }}
-                />
-              </div>
-              <span style={{ fontSize: 'var(--font-size-xs)', color: strength.color }}>{strength.label}</span>
-            </div>
-          )}
-        </div>
-
-
-        <div className="encode-action-divider" />
-
-
-        <div className="encode-capacity-col">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-4)' }}>
-            <CapacityArc pct={usedPct} />
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)', flex: 1, minWidth: 0 }}>
-              <div className="quality-indicator">
-                <div className="quality-dot" style={{ background: quality.color }} />
-                <span className="quality-label">Quality</span>
-                <span className="quality-value" style={{ color: quality.color }}>{quality.label}</span>
-              </div>
-              {capacityBytes > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 'var(--font-size-xs)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
-                    <span>Payload</span>
-                    <span className="mono">{formatBytes(effectivePayloadSize)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
-                    <span>Available</span>
-                    <span className="mono" style={{ color: usedPct > 85 ? 'var(--accent-danger)' : 'var(--accent-success)' }}>
-                      {formatBytes(Math.max(0, capacityBytes - effectivePayloadSize))}
-                    </span>
-                  </div>
-                </div>
+        <Stage
+          loading={s.loading}
+          error={s.loadError}
+          hasCarrier={!!s.carrier}
+          layer={layer}
+          smooth={s.view === 'image'}
+          pixels={s.view === 'changes' && s.after ? s.after : pixels}
+          wave={s.carrier?.wave ?? null}
+          marks={marks}
+          busy={running ? STAGE_TEXT[s.stage ?? 'read'] : null}
+          lowBits={s.bits}
+          loupe={loupe && info?.kind === 'image'}
+          empty={{
+            icon: 'image',
+            title: 'Drop the carrier here',
+            body: <p>A PNG, BMP or JPEG image, or a WAV or FLAC recording. The result is saved as PNG, BMP or WAV.</p>,
+          }}
+          onOpen={openCarrier}
+          onDropPath={(p) => void s.openCarrier(p)}
+          overlay={
+            <>
+              {running && (
+                <span className="stage-status" role="status">
+                  <Icon name="spinner" className="spin" />
+                  {STAGE_TEXT[s.stage ?? 'read']}
+                </span>
               )}
-            </div>
-          </div>
-
-          <Button variant="primary" size="lg" onClick={handleEncode} disabled={!canEncode} style={{ width: '100%', marginTop: 'var(--space-3)' }} icon={<LockIcon />}>
-            Encode &amp; Save
-          </Button>
-        </div>
+              {s.view === 'changes' && changes && (
+                <span className="stage-note is-spot">
+                  <Icon name="info" />
+                  <span>
+                    Marked pixels hold changed low bits. {plural(changes.changedPixels, 'pixel')} changed, by at most {changes.maxChange} step
+                    {changes.maxChange === 1 ? '' : 's'} out of 255.
+                  </span>
+                </span>
+              )}
+              {s.view === 'changes' && s.audioDiff && (
+                <span className="stage-note is-spot">
+                  <Icon name="info" />
+                  <span>
+                    {plural(s.audioDiff.changed, 'sample')} changed, by at most {s.audioDiff.max_change} step{s.audioDiff.max_change === 1 ? '' : 's'}. Bars
+                    show where.
+                  </span>
+                </span>
+              )}
+            </>
+          }
+          bar={
+            s.carrier && info ? (
+              <>
+                <CarrierName path={s.carrier.path} info={info} onClear={running ? undefined : clearCarrier} />
+                <Segmented size="sm" label="View" value={s.view} options={views} onChange={(v) => s.patch({ view: v })} />
+                {info.kind === 'image' && (
+                  <IconButton icon="loupe" label={loupe ? 'Hide the loupe' : 'Show the loupe'} kbd="L" size="sm" side="top" active={loupe} onClick={() => setSettings({ loupe: !loupe })} />
+                )}
+                <Facts info={info} />
+              </>
+            ) : null
+          }
+        />
       </div>
 
-
-      <AnimatePresence>
-        {jobStatus !== 'idle' && (
-          <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-            <EncodeProgress />
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-
-      <AnimatePresence>
-        {jobStatus === 'done' && encodeResult && (
-          <motion.div
-            className="success-card"
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-          >
-            <div className="success-card-header">
-              <CheckIcon />
-              Payload successfully hidden
+      <aside className="work-side" aria-label="Encode options">
+        <div className="side-scroll">
+          <section className="side-section">
+            <div className="side-head">
+              <h2 className="side-title">What to hide</h2>
+              <Segmented
+                size="sm"
+                label="Payload type"
+                value={s.mode}
+                options={[
+                  { value: 'text', label: 'Message' },
+                  { value: 'file', label: 'File' },
+                ]}
+                onChange={(mode) => s.patch({ mode })}
+              />
             </div>
-            <Tooltip content={encodeResult.output_path} side="top">
-              <div className="success-card-path">{encodeResult.output_path}</div>
-            </Tooltip>
-            <div className="success-card-stats">
-              <div className="success-card-stat">
-                <span className="success-card-stat-label">Payload</span>
-                <span className="success-card-stat-val">{formatBytes(encodeResult.payload_bytes)}</span>
+            {s.mode === 'text' ? (
+              <TextArea
+                label="Message"
+                value={s.text}
+                onChange={(text) => s.patch({ text })}
+                placeholder="Meet at the north gate at six."
+                rows={4}
+                aside={<span className="field-aside num">{formatBytes(new TextEncoder().encode(s.text).length)}</span>}
+              />
+            ) : (
+              <PayloadFile />
+            )}
+          </section>
+
+          <section className="side-section">
+            <PasswordField
+              label="Password"
+              value={s.password}
+              onChange={(password) => s.patch({ password })}
+              placeholder="At least 8 characters"
+              onKeyDown={(e) => e.key === 'Enter' && void encode()}
+              hint={<Strength password={s.password} />}
+            />
+          </section>
+
+          <section className="side-section">
+            <div className="field">
+              <div className="field-head">
+                <span className="field-label" id="depth-label">
+                  Depth
+                </span>
+                <span className="field-aside">bits per value</span>
               </div>
-              <div className="success-card-stat">
-                <span className="success-card-stat-label">Capacity used</span>
-                <span className="success-card-stat-val">{encodeResult.capacity_used_pct.toFixed(1)}%</span>
-              </div>
-              <div className="success-card-stat">
-                <span className="success-card-stat-label">Output size</span>
-                <span className="success-card-stat-val">{formatBytes(encodeResult.capacity_bytes)}</span>
-              </div>
+              <Segmented
+                stretch
+                label="Depth in bits per value"
+                value={s.bits}
+                options={DEPTHS.map((d) => ({ value: d, label: `${d}`, hint: info ? formatBytes(info.capacity[d - 1]) : '' }))}
+                onChange={(bits) => s.patch({ bits })}
+              />
+              <p className="field-note">
+                {s.bits === 1
+                  ? 'Changes each value by at most 1. The safest choice.'
+                  : `Changes each value by up to ${(1 << s.bits) - 1}. More room, easier to detect.`}
+              </p>
             </div>
-            <div className="success-card-actions">
-              <Button variant="secondary" size="sm" onClick={handleCopyPath}>Copy path</Button>
-              <Button variant="secondary" size="sm" onClick={handleOpenFolder}>Open folder</Button>
+            <div className="field">
+              <span className="field-label">Cipher</span>
+              <Segmented stretch size="sm" label="Cipher" value={s.cipher} options={CIPHERS.map((c) => ({ value: c.id, label: c.label }))} onChange={(cipher) => s.patch({ cipher })} />
             </div>
-          </motion.div>
-        )}
-        {jobStatus === 'error' && jobError && (
-          <motion.div
-            className="card"
-            style={{ padding: 'var(--space-4)', color: 'var(--accent-danger)', fontSize: 'var(--font-size-sm)', overflowWrap: 'break-word', wordBreak: 'break-word' }}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-          >
-            ✕ {jobError}
-          </motion.div>
-        )}
-      </AnimatePresence>
+            <TextField
+              label="Shuffle seed"
+              aside={<span className="field-aside">optional</span>}
+              mono
+              value={s.seed}
+              onChange={(seed) => s.patch({ seed })}
+              placeholder="harbour-42"
+              error={seedProblem}
+              hint="A second secret that changes where the bits go. You need it again to decode."
+            />
+          </section>
+        </div>
+
+        <div className="side-foot">
+          {s.status === 'done' && s.result ? (
+            <Result />
+          ) : (
+            <>
+              <FitMeter fill={fill} payload={payloadBytes} room={room} bits={s.bits} show={!!info && hasPayload} />
+              {s.status === 'error' && s.error && (
+                <p className="side-error selectable" role="alert">
+                  <Icon name="alert" />
+                  <span>{s.error}</span>
+                </p>
+              )}
+              <Button
+                variant="primary"
+                size="lg"
+                icon="lock"
+                kbd="Ctrl Enter"
+                busy={running}
+                disabled={!!blocker}
+                onClick={() => void encode()}
+                className="side-action"
+              >
+                {running ? STAGE_TEXT[s.stage ?? 'read'] : 'Encode and save'}
+              </Button>
+              {blocker && !running && <p className="side-blocker">{blocker}</p>}
+            </>
+          )}
+        </div>
+      </aside>
     </div>
   );
 }
 
-
-function LockIcon() {
+function Strength({ password }: { password: string }) {
+  const { ticks, text } = strength(password);
+  if (!password) return <>Use a phrase you can remember. Nobody can recover it for you.</>;
   return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-      <rect x="2" y="7" width="12" height="8" rx="2" stroke="currentColor" strokeWidth="1.5"/>
-      <path d="M5 7V5a3 3 0 016 0v2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
-    </svg>
+    <span className="strength">
+      <span className={`strength-ticks t${ticks}`} aria-hidden="true">
+        {[1, 2, 3, 4].map((i) => (
+          <i key={i} className={i <= ticks ? 'on' : ''} />
+        ))}
+      </span>
+      {text}
+    </span>
   );
 }
 
-function CheckIcon() {
+function PayloadFile() {
+  const s = useEncode();
+  const ref = useRef<HTMLDivElement>(null);
+  const over = useDropTarget(ref, (paths) => paths[0] && void s.setPayloadFile(paths[0]));
+  const choose = async () => {
+    const p = await pickAnyFile();
+    if (p) await s.setPayloadFile(p);
+  };
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-      <circle cx="8" cy="8" r="7" stroke="var(--accent-success)" strokeWidth="1.5"/>
-      <path d="M5 8l2 2 4-4" stroke="var(--accent-success)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-    </svg>
+    <div ref={ref} className={`file-well ${over ? 'is-over' : ''}`}>
+      {s.payloadPath ? (
+        <>
+          <Icon name="file" />
+          <div className="file-well-text">
+            <span className="file-well-name" title={s.payloadPath}>
+              {basename(s.payloadPath)}
+            </span>
+            <span className="file-well-size num">{formatBytes(s.payloadSize)}</span>
+          </div>
+          <IconButton icon="x" label="Remove the file" size="sm" onClick={s.clearPayload} />
+        </>
+      ) : (
+        <>
+          <Icon name="file" />
+          <div className="file-well-text">
+            <span className="file-well-name is-muted">{over ? 'Drop to hide this file' : 'Drop a file, or choose one'}</span>
+            <span className="file-well-size">Any type. Its name is kept, encrypted.</span>
+          </div>
+          <Button size="sm" onClick={() => void choose()}>
+            Choose
+          </Button>
+        </>
+      )}
+    </div>
   );
 }
 
-function FileIcon({ dim }: { dim?: boolean }) {
+function FitMeter({ fill, payload, room, bits, show }: { fill: number; payload: number; room: number; bits: number; show: boolean }) {
+  const pct = Math.min(1, fill);
+  const tone = fill > 1 ? 'is-over' : fill > 0.85 ? 'is-tight' : '';
   return (
-    <svg width="24" height="24" viewBox="0 0 28 28" fill="none"
-      style={{ color: dim ? 'var(--text-muted)' : 'var(--accent-primary)', flexShrink: 0 }}>
-      <rect x="4" y="2" width="14" height="20" rx="2" stroke="currentColor" strokeWidth="1.5"/>
-      <path d="M14 2l6 6v16H8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-      <path d="M14 2v6h6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-    </svg>
+    <div className={`fit ${tone}`} aria-live="polite">
+      <div className="fit-row">
+        <span>{show ? (fill > 1 ? 'Too large for this depth' : 'Room used') : 'Room'}</span>
+        <span className="num">
+          {show ? (
+            <>
+              {formatBytes(payload)} of {formatBytes(room)}
+            </>
+          ) : room > 0 ? (
+            <>
+              {formatBytes(room)} at {bits} bit{bits === 1 ? '' : 's'}
+            </>
+          ) : (
+            'No carrier yet'
+          )}
+        </span>
+      </div>
+      <div className="fit-track" role="presentation">
+        <span className="fit-bar" style={{ transform: `scaleX(${show ? pct : 0})` }} />
+      </div>
+      {show && <p className="fit-note">Measured before compression. Text often shrinks a lot.</p>}
+    </div>
+  );
+}
+
+function Result() {
+  const s = useEncode();
+  const el = useRef<HTMLDivElement>(null);
+  const r = s.result!;
+  useLayoutEffect(() => {
+    if (el.current) enter(el.current, { opacity: 0, y: 8 });
+  }, []);
+  const share = (r.changed_slots / Math.max(1, r.total_slots)) * 100;
+  return (
+    <div ref={el} className="result" role="status">
+      <div className="result-head">
+        <span className="result-icon">
+          <Icon name="check" />
+        </span>
+        <div className="result-title">
+          <p>Saved and checked</p>
+          <p className="result-path mono selectable" title={r.output_path}>
+            {basename(r.output_path)}
+          </p>
+        </div>
+        <Button size="sm" variant="quiet" className="result-done" onClick={s.dismissResult}>
+          Done
+        </Button>
+      </div>
+      <dl className="result-facts">
+        <div>
+          <dt>Output file</dt>
+          <dd className="num">{formatBytes(r.output_bytes)}</dd>
+        </div>
+        <div>
+          <dt>Stored</dt>
+          <dd className="num">
+            {formatBytes(r.stored_bytes)} of {formatBytes(r.capacity_bytes)}
+          </dd>
+        </div>
+        <div>
+          <dt>Values touched</dt>
+          <dd className="num">{share < 0.1 ? '< 0.1' : share.toFixed(1)}%</dd>
+        </div>
+        <div>
+          <dt>Cipher</dt>
+          <dd>
+            {CIPHERS.find((c) => c.id === r.cipher)?.label}, {r.bits} bit{r.bits === 1 ? '' : 's'}
+          </dd>
+        </div>
+      </dl>
+      <div className="result-actions">
+        <Button size="sm" icon="folder" onClick={() => api.reveal(r.output_path).catch((e) => toast.error('Could not open the folder', String(e)))}>
+          Show in folder
+        </Button>
+        <Button
+          size="sm"
+          variant="quiet"
+          icon="copy"
+          onClick={() =>
+            navigator.clipboard
+              .writeText(r.output_path)
+              .then(() => toast.ok('Path copied'))
+              .catch(() => toast.error('Could not copy the path'))
+          }
+        >
+          Copy path
+        </Button>
+      </div>
+    </div>
   );
 }

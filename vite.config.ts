@@ -15,13 +15,12 @@ export default defineConfig(async () => ({
     watch: { ignored: ["**/src-tauri/**"] },
   },
   build: {
+    target: "es2022",
     rollupOptions: {
       output: {
         manualChunks: {
-          vendor: ['react', 'react-dom'],
-          motion: ['framer-motion'],
-          charts: ['recharts'],
-          wavesurfer: ['wavesurfer.js'],
+          vendor: ["react", "react-dom", "react-router-dom", "zustand"],
+          motion: ["gsap"],
         },
       },
     },

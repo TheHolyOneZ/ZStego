@@ -1,0 +1,153 @@
+.app {
+  display: grid;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  grid-template-rows: var(--titlebar-h) minmax(0, 1fr);
+  height: 100vh;
+  width: 100vw;
+  background: var(--ground);
+  overflow: hidden;
+}
+
+.titlebar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  height: var(--titlebar-h);
+  padding-left: 18px;
+  gap: 12px;
+  background: var(--ground);
+  user-select: none;
+}
+
+.titlebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.titlebar-name {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-1);
+  font-variation-settings: "SHRP" 40;
+}
+
+.titlebar-crumb {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--text-sm);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.titlebar-crumb::before {
+  content: "";
+  width: 1px;
+  height: 14px;
+  background: var(--line-3);
+}
+
+.titlebar-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.window-buttons {
+  display: flex;
+  align-self: stretch;
+}
+
+.window-btn {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 100%;
+  color: var(--text-3);
+  transition:
+    background-color var(--dur-micro) var(--ease-settle),
+    color var(--dur-micro) var(--ease-settle);
+}
+
+.window-btn:hover {
+  background: var(--hover);
+  color: var(--text-1);
+}
+
+.window-btn:active {
+  background: var(--press);
+}
+
+.window-close:hover,
+.window-close:active {
+  background: var(--close-hover);
+  color: #ffffff;
+}
+
+.window-btn:focus-visible {
+  outline-offset: -3px;
+}
+
+.rail {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0 12px;
+  background: var(--ground);
+  user-select: none;
+}
+
+.rail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rail-item {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  color: var(--text-3);
+  transition:
+    background-color var(--dur-micro) var(--ease-settle),
+    color var(--dur-micro) var(--ease-settle);
+}
+
+.rail-item:hover {
+  background: var(--hover);
+  color: var(--text-1);
+}
+
+.rail-item.is-active {
+  background: var(--raised);
+  color: var(--spot-text);
+  box-shadow: inset 0 0 0 1px var(--line-1), var(--bezel);
+}
+
+.rail-pip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 3px;
+  height: 20px;
+  border-radius: 0 2px 2px 0;
+  background: var(--spot);
+  opacity: 0;
+}
+
+.sheet {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  background: var(--panel);
+  border-top-left-radius: var(--radius-lg);
+  box-shadow: inset 1px 1px 0 var(--line-1);
+  overflow: hidden;
+}
